@@ -47,15 +47,38 @@ type Config struct {
 	TokenTTL  time.Duration
 }
 
+// Store is the persistence contract required by Server (implemented by *store.Store).
+type Store interface {
+	SigningKey(ctx context.Context) ([]byte, error)
+	NewPlayer(ctx context.Context) (player, session string, err error)
+	PlayerBySession(ctx context.Context, token string) (string, error)
+	PlayerExists(ctx context.Context, id string) bool
+	PutLobby(ctx context.Context, l store.Doc) error
+	GetLobby(ctx context.Context, id string) (store.Doc, error)
+	LobbyByCode(ctx context.Context, code string) (store.Doc, error)
+	PublicLobbies(ctx context.Context, cutoff int64, limit int) ([]store.Doc, error)
+	HostedLobbies(ctx context.Context, player string, cutoff int64) ([]string, error)
+	JoinedLobbies(ctx context.Context, player string, cutoff int64) ([]string, error)
+	DeleteLobby(ctx context.Context, id string) error
+	Touch(ctx context.Context, id string) error
+	PutTicket(ctx context.Context, t store.Ticket) error
+	GetTicket(ctx context.Context, id string) (store.Ticket, error)
+	DeleteTicket(ctx context.Context, id string) error
+	Match(ctx context.Context, ticket string, min, max int, maxWait int64) (string, error)
+	PutAllocation(ctx context.Context, a store.Allocation) error
+	AllocationByCode(ctx context.Context, code string) (store.Allocation, error)
+	AllocationByID(ctx context.Context, id string) (store.Allocation, error)
+}
+
 type Server struct {
 	cfg   Config
-	db    *store.Store
+	db    Store
 	key   []byte
 	hosts map[string]http.Handler
 }
 
 // New builds the service; the signing key is read from (or created in) the store.
-func New(ctx context.Context, db *store.Store, cfg Config) (*Server, error) {
+func New(ctx context.Context, db Store, cfg Config) (*Server, error) {
 	key, err := db.SigningKey(ctx)
 	if err != nil {
 		return nil, err
@@ -222,6 +245,17 @@ func (s *Server) wire() http.Handler {
 	})
 }
 
-// multiplay hosts dedicated game servers; OpenPak runs none, so every call is unserved (404, logged)
-// until a capture shows what the game needs from it.
-func (s *Server) multiplay() http.Handler { return notFound(http.NewServeMux()) }
+// multiplay serves fleet QoS region discovery (used by Gang Beasts v1.28.1 before matchmaking);
+// dedicated game server allocation endpoints remain unserved (404, logged).
+func (s *Server) multiplay() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/fleets/{fleetId}/qos-regions", func(w http.ResponseWriter, r *http.Request) {
+		if s.noRelay(w) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"regions": []any{map[string]any{"id": s.cfg.Region, "name": "OpenPak"}},
+		})
+	})
+	return notFound(mux)
+}

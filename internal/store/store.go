@@ -161,6 +161,42 @@ func (s *Store) DeleteLobby(ctx context.Context, id string) error {
 	return err
 }
 
+// HostedLobbies returns the ids of active lobbies hosted by player.
+func (s *Store) HostedLobbies(ctx context.Context, player string, cutoff int64) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id FROM ugs.lobbies WHERE host=$1 AND updated>=$2 ORDER BY created DESC`, player, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// JoinedLobbies returns the ids of active lobbies containing player in doc.players.
+func (s *Store) JoinedLobbies(ctx context.Context, player string, cutoff int64) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id FROM ugs.lobbies WHERE updated>=$1 AND EXISTS (SELECT 1 FROM jsonb_array_elements(doc->'players') p WHERE p->>'id'=$2) ORDER BY created DESC`, cutoff, player)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // Touch refreshes a lobby's heartbeat.
 func (s *Store) Touch(ctx context.Context, id string) error {
 	t, err := s.pool.Exec(ctx, `UPDATE ugs.lobbies SET updated=$2 WHERE id=$1`, id, now())

@@ -3,6 +3,7 @@ package serve
 import (
 	"crypto/rand"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"openpak/ugs/internal/store"
@@ -77,30 +78,36 @@ func (s *Server) noRelay(w http.ResponseWriter) bool {
 // service yet; without UGS_RELAY_HOST nothing is allocated.
 func (s *Server) relay() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/allocations", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
-		if s.noRelay(w) {
-			return
-		}
-		in := readJSON(r)
-		id := str(in, "allocationId")
-		if id == "" {
-			id = store.ID(16)
-		}
-		a := store.Allocation{ID: id, Player: p, JoinCode: joinCode(), Region: s.cfg.Region, MaxConnections: num(in, "maxConnections", 8)}
-		if err := s.db.PutAllocation(r.Context(), a); err != nil {
-			writeErr(w, 500, "internal error")
-			return
-		}
-		reply(w, 201, map[string]any{"id": a.ID, "allocation": s.allocation(a)})
-	}))
-	mux.HandleFunc("POST /v1/join-codes", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
+	allocate := func(statusCode int) http.HandlerFunc {
+		return s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
+			if s.noRelay(w) {
+				return
+			}
+			in := readJSON(r)
+			id := str(in, "allocationId")
+			if id == "" {
+				id = store.ID(16)
+			}
+			a := store.Allocation{ID: id, Player: p, JoinCode: joinCode(), Region: s.cfg.Region, MaxConnections: num(in, "maxConnections", 8)}
+			if err := s.db.PutAllocation(r.Context(), a); err != nil {
+				writeErr(w, 500, "internal error")
+				return
+			}
+			reply(w, statusCode, map[string]any{"id": a.ID, "allocation": s.allocation(a)})
+		})
+	}
+	joinCodeH := s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		a, err := s.db.AllocationByID(r.Context(), str(readJSON(r), "allocationId"))
 		if err != nil || a.Player != p {
 			writeErr(w, 404, "allocation not found")
 			return
 		}
 		reply(w, 200, map[string]any{"joinCode": a.JoinCode})
-	}))
+	})
+	mux.HandleFunc("POST /v1/allocate", allocate(200))
+	mux.HandleFunc("POST /v1/allocations", allocate(201))
+	mux.HandleFunc("POST /v1/joincode", joinCodeH)
+	mux.HandleFunc("POST /v1/join-codes", joinCodeH)
 	mux.HandleFunc("POST /v1/join", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		a, err := s.db.AllocationByCode(r.Context(), strings.ToUpper(str(readJSON(r), "joinCode")))
 		if err != nil {
@@ -118,12 +125,21 @@ func (s *Server) relay() http.Handler {
 // qos lists the relay region for latency probing; the probe is answered by the relay transport.
 func (s *Server) qos() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/qos-servers", func(w http.ResponseWriter, r *http.Request) {
+	servers := func(w http.ResponseWriter, r *http.Request) {
 		if s.noRelay(w) {
 			return
 		}
-		srv := []any{map[string]any{"regionId": s.cfg.Region, "ipv4": s.cfg.RelayHost, "ipv6": nil, "port": s.cfg.RelayPort}}
+		srv := []any{map[string]any{
+			"regionId":  s.cfg.Region,
+			"ipv4":      s.cfg.RelayHost,
+			"ipv6":      nil,
+			"port":      s.cfg.RelayPort,
+			"endpoints": []any{s.cfg.RelayHost + ":" + strings.TrimSpace(strconv.Itoa(s.cfg.RelayPort))},
+		}}
 		reply(w, 200, map[string]any{"servers": srv})
-	})
+	}
+	mux.HandleFunc("GET /v1/servers", servers)
+	mux.HandleFunc("GET /v1/services/{service}/servers", servers)
+	mux.HandleFunc("GET /v1/qos-servers", servers)
 	return notFound(mux)
 }
