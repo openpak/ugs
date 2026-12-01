@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS ugs.tickets (
 CREATE INDEX IF NOT EXISTS tickets_queue ON ugs.tickets(queue, created);
 CREATE TABLE IF NOT EXISTS ugs.allocations (
 	id TEXT PRIMARY KEY, player TEXT NOT NULL, join_code TEXT NOT NULL UNIQUE,
-	max_connections INT NOT NULL, region TEXT NOT NULL, created BIGINT NOT NULL);`
+	max_connections INT NOT NULL, region TEXT NOT NULL, created BIGINT NOT NULL,
+	connection_data BYTEA NOT NULL DEFAULT '\x', hmac_key BYTEA NOT NULL DEFAULT '\x');
+ALTER TABLE ugs.allocations ADD COLUMN IF NOT EXISTS connection_data BYTEA NOT NULL DEFAULT '\x';
+ALTER TABLE ugs.allocations ADD COLUMN IF NOT EXISTS hmac_key BYTEA NOT NULL DEFAULT '\x';`
 
 // Open connects (a pool of at most 2 connections) and creates the schema.
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -284,21 +287,24 @@ func (s *Store) Match(ctx context.Context, ticket string, min, max int, maxWait 
 	return t.MatchID, err
 }
 
-// Allocation is a relay allocation.
+// Allocation is a relay host allocation.
 type Allocation struct {
 	ID, Player, JoinCode, Region string
 	MaxConnections               int
+	ConnectionData               []byte
+	HMACKey                      []byte
 }
 
 func (s *Store) PutAllocation(ctx context.Context, a Allocation) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO ugs.allocations(id,player,join_code,max_connections,region,created) VALUES($1,$2,$3,$4,$5,$6)`,
-		a.ID, a.Player, a.JoinCode, a.MaxConnections, a.Region, now())
+	_, err := s.pool.Exec(ctx, `INSERT INTO ugs.allocations(id,player,join_code,max_connections,region,created,connection_data,hmac_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+		a.ID, a.Player, a.JoinCode, a.MaxConnections, a.Region, now(), a.ConnectionData, a.HMACKey)
 	return err
 }
 
 func (s *Store) AllocationByCode(ctx context.Context, code string) (Allocation, error) {
 	var a Allocation
-	err := s.pool.QueryRow(ctx, `SELECT id,player,join_code,max_connections,region FROM ugs.allocations WHERE join_code=$1`, code).Scan(&a.ID, &a.Player, &a.JoinCode, &a.MaxConnections, &a.Region)
+	err := s.pool.QueryRow(ctx, `SELECT id,player,join_code,max_connections,region,connection_data,hmac_key FROM ugs.allocations WHERE join_code=$1`, code).
+		Scan(&a.ID, &a.Player, &a.JoinCode, &a.MaxConnections, &a.Region, &a.ConnectionData, &a.HMACKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -307,11 +313,30 @@ func (s *Store) AllocationByCode(ctx context.Context, code string) (Allocation, 
 
 func (s *Store) AllocationByID(ctx context.Context, id string) (Allocation, error) {
 	var a Allocation
-	err := s.pool.QueryRow(ctx, `SELECT id,player,join_code,max_connections,region FROM ugs.allocations WHERE id=$1`, id).Scan(&a.ID, &a.Player, &a.JoinCode, &a.MaxConnections, &a.Region)
+	err := s.pool.QueryRow(ctx, `SELECT id,player,join_code,max_connections,region,connection_data,hmac_key FROM ugs.allocations WHERE id=$1`, id).
+		Scan(&a.ID, &a.Player, &a.JoinCode, &a.MaxConnections, &a.Region, &a.ConnectionData, &a.HMACKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, ErrNotFound
 	}
 	return a, err
+}
+
+// ActiveAllocations returns all persisted host allocations that have relay credentials.
+func (s *Store) ActiveAllocations(ctx context.Context) ([]Allocation, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id,player,join_code,max_connections,region,connection_data,hmac_key FROM ugs.allocations WHERE octet_length(hmac_key)=64 AND octet_length(connection_data)>0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Allocation
+	for rows.Next() {
+		var a Allocation
+		if err := rows.Scan(&a.ID, &a.Player, &a.JoinCode, &a.MaxConnections, &a.Region, &a.ConnectionData, &a.HMACKey); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // Sweep deletes what nobody refreshed: lobbies idle past lobbyTTL seconds, tickets and allocations older than a day.

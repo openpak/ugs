@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.0 — 2026-12-01
+
+- **Unity QoS UDP responder (`internal/qos`) and Unity Relay UDP transport (`internal/relay`) for Gang Beasts v1.28.1 (`openpak/prds#55`):**
+  - `internal/qos`: added UDP QoS latency probe responder (`0x59` request -> 13-byte `0x95` response echoing sequence, little-endian identifier, and little-endian timestamp with `version=0, flowControl=0`), bound on `:UGS_QOS_PORT` (default `37001`) when `UGS_RELAY_HOST` is set.
+  - `internal/relay`: added stateful Unity Relay UDP server (`0xDA72` v0 header) implementing HMAC-SHA256 `Bind` authentication (64-byte key, 255-byte zero-padded `ConnectionData`, replay-checked nonce -> 4-byte `BindReceived`), `Ping` keepalive echo, `ConnectRequest` -> 36-byte `Accepted` (`From=hostAllocId, To=clientAllocId`), bidirectional `Relay` packet forwarding (big-endian payload length, source-address verified), `Disconnect`, `Close`, `Error`, and idle/TTL sweep, bound on `:UGS_RELAY_PORT` (default `37000`) when `UGS_RELAY_HOST` is set.
+  - `internal/serve/relay.go` & `internal/store`:
+    - Upgraded allocation HMAC keys to 64 bytes (required by UTP `RelayHMACKey`) and persisted host `connection_data` and `hmac_key` in `ugs.allocations` (with automatic idempotent column migration and startup preload into the UDP Relay server).
+    - `POST /v1/join` now issues a distinct client `allocationId`, `connectionData`, and 64-byte `key` alongside the host's `connectionData` as `hostConnectionData`, registering the client directly with the live UDP Relay server.
+    - Advertised `secure: false` on both `"udp"` and `"dtls"` `serverEndpoints` entries so clients requesting `"dtls"` (Gang Beasts `RelayPostBox`) use plain UDP with HMAC-SHA256 `BIND` authentication.
+    - `qos-discovery` `/v1/servers` now advertises `UGS_RELAY_HOST:UGS_QOS_PORT`.
+  - Added unit and loopback UDP integration tests covering QoS probing, full REST + UDP Relay lifecycle, reconnects, maxConnections enforcement, spoofed source rejection, `Close`, and idle sweep.
+  - Updated `Dockerfile` (`EXPOSE 22680 22681 37000/udp 37001/udp`), `docs/deploy.md`, and `docs/protocol.md`.
+
 ## v0.5.0 — 2026-12-01
 
 - **Unity SDK status codes, response schemas, and Wire WebSocket verified against Gang Beasts v1.28.1 IL2CPP (`openpak/prds#55`):**

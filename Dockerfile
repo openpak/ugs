@@ -12,5 +12,5 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs
 FROM gcr.io/distroless/static
 COPY --from=build /out/ugsd /ugsd
 USER nonroot:nonroot
-EXPOSE 22680 22681
+EXPOSE 22680 22681 37000/udp 37001/udp
 ENTRYPOINT ["/ugsd"]

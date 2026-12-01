@@ -1,7 +1,8 @@
 // Command ugsd serves the Unity Gaming Services hostnames Gang Beasts dials, from
 // OpenPak's own Postgres state. Plain HTTP on the block base (Traefik ends the guest TLS in
 // front, the same arrangement as servers/t17), one handler per hostname, health on base+1.
-// Nothing is ever forwarded to Unity.
+// When UGS_RELAY_HOST is set, ugsd also serves the Unity Relay UDP transport and Unity QoS
+// UDP probe responder. Nothing is ever forwarded to Unity.
 package main
 
 import (
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"time"
 
+	"openpak/ugs/internal/qos"
+	"openpak/ugs/internal/relay"
 	"openpak/ugs/internal/serve"
 	"openpak/ugs/internal/store"
 )
@@ -41,6 +44,54 @@ func main() {
 			log.Fatal("UGS_RELAY_PORT must be a number")
 		}
 	}
+	if v := os.Getenv("UGS_QOS_PORT"); v != "" {
+		if cfg.QoSPort, err = strconv.Atoi(v); err != nil {
+			log.Fatal("UGS_QOS_PORT must be a number")
+		}
+	}
+	if cfg.RelayHost != "" {
+		if cfg.RelayPort == 0 {
+			cfg.RelayPort = serve.DefaultRelayPort
+		}
+		if cfg.QoSPort == 0 {
+			cfg.QoSPort = serve.DefaultQoSPort
+		}
+		relaySrv, err := relay.Listen(fmt.Sprintf(":%d", cfg.RelayPort))
+		if err != nil {
+			log.Fatalf("relay udp listen :%d: %v", cfg.RelayPort, err)
+		}
+		defer relaySrv.Close()
+
+		if allocs, err := db.ActiveAllocations(ctx); err != nil {
+			slog.Warn("relay preload failed", "err", err)
+		} else {
+			for _, a := range allocs {
+				if idBytes, ok := serve.ParseUUID16(a.ID); ok {
+					_ = relaySrv.RegisterHost(idBytes, a.ConnectionData, a.HMACKey, a.MaxConnections)
+				}
+			}
+		}
+		go func() {
+			if err := relaySrv.Serve(ctx); err != nil {
+				slog.Error("relay udp serve", "err", err)
+			}
+		}()
+
+		qosSrv, err := qos.Listen(fmt.Sprintf(":%d", cfg.QoSPort))
+		if err != nil {
+			log.Fatalf("qos udp listen :%d: %v", cfg.QoSPort, err)
+		}
+		defer qosSrv.Close()
+		go func() {
+			if err := qosSrv.Serve(ctx); err != nil {
+				slog.Error("qos udp serve", "err", err)
+			}
+		}()
+
+		cfg.Relay = relaySrv
+		log.Printf("relay udp :%d qos udp :%d advertising %s", cfg.RelayPort, cfg.QoSPort, cfg.RelayHost)
+	}
+
 	srv, err := serve.New(ctx, db, cfg)
 	if err != nil {
 		log.Fatalf("serve: %v", err)

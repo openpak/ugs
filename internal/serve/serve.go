@@ -38,14 +38,28 @@ const (
 	HostMatchmaker = "matchmaker.services.api.unity.com"
 )
 
+// Default UDP ports when RelayHost is configured and ports are omitted.
+const (
+	DefaultRelayPort = 37000
+	DefaultQoSPort   = 37001
+)
+
+// RelayRegistrar registers REST-issued allocations with the live UDP Relay server.
+type RelayRegistrar interface {
+	RegisterHost(id [16]byte, connData, hmacKey []byte, maxConnections int) error
+	RegisterClient(id [16]byte, connData, hmacKey []byte, hostID [16]byte) error
+}
+
 // Config is what the service needs besides its store.
 type Config struct {
-	// RelayHost and RelayPort name the relay transport endpoint handed to clients. Empty RelayHost
-	// means no relay runs: allocations and matches are not issued.
+	// RelayHost, RelayPort, and QoSPort name the UDP relay and QoS probe endpoints handed to
+	// clients. Empty RelayHost means no relay runs: allocations and matches are not issued.
 	RelayHost string
 	RelayPort int
+	QoSPort   int
 	Region    string
 	TokenTTL  time.Duration
+	Relay     RelayRegistrar
 }
 
 // Store is the persistence contract required by Server (implemented by *store.Store).
@@ -86,6 +100,14 @@ func New(ctx context.Context, db Store, cfg Config) (*Server, error) {
 	}
 	if cfg.Region == "" {
 		cfg.Region = "openpak"
+	}
+	if cfg.RelayHost != "" {
+		if cfg.RelayPort == 0 {
+			cfg.RelayPort = DefaultRelayPort
+		}
+		if cfg.QoSPort == 0 {
+			cfg.QoSPort = DefaultQoSPort
+		}
 	}
 	if cfg.TokenTTL == 0 {
 		cfg.TokenTTL = time.Hour

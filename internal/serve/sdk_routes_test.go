@@ -284,7 +284,7 @@ func TestUnitySDKRoutes(t *testing.T) {
 		t.Fatalf("POST /v1/{id}/reconnect: %d", code)
 	}
 
-	// Unity Relay SDK v1 paths: POST /v1/allocate returns 201 with meta/data/UUID/reliable.
+	// Unity Relay SDK v1 paths: POST /v1/allocate returns 201 with meta/data/UUID/64B key/reliable/secure=false.
 	code, al := call(t, s, HostRelay, "POST", "/v1/allocate", a, map[string]any{"maxConnections": 8})
 	if code != 201 || al["id"] == "" || al["meta"] == nil {
 		t.Fatalf("POST /v1/allocate: %d %v", code, al)
@@ -298,13 +298,33 @@ func TestUnitySDKRoutes(t *testing.T) {
 	if err != nil || len(allocBytes) != 16 {
 		t.Fatalf("allocationIdBytes invalid: %v %d", err, len(allocBytes))
 	}
+	hmacKey, err := base64.StdEncoding.DecodeString(allocObj["key"].(string))
+	if err != nil || len(hmacKey) != 64 {
+		t.Fatalf("key must be 64 bytes: %v %d", err, len(hmacKey))
+	}
 	ep0 := allocObj["serverEndpoints"].([]any)[0].(map[string]any)
 	if _, hasRel := ep0["reliable"]; !hasRel {
 		t.Fatalf("RelayServerEndpoint missing required reliable field: %v", ep0)
 	}
+	ep1 := allocObj["serverEndpoints"].([]any)[1].(map[string]any)
+	if ep1["connectionType"] != "dtls" || ep1["secure"] != false {
+		t.Fatalf("dtls endpoint must advertise secure=false for plain UDP relay: %v", ep1)
+	}
 	code, jc := call(t, s, HostRelay, "POST", "/v1/joincode", a, map[string]any{"allocationId": allocID})
 	if code != 200 || jc["joinCode"] == "" || jc["meta"] == nil || jc["links"] == nil {
 		t.Fatalf("POST /v1/joincode: %d %v", code, jc)
+	}
+	code, joined := call(t, s, HostRelay, "POST", "/v1/join", b, map[string]any{"joinCode": jc["joinCode"].(string)})
+	if code != 200 || joined["meta"] == nil {
+		t.Fatalf("POST /v1/join: %d %v", code, joined)
+	}
+	joinObj := joined["data"].(map[string]any)["allocation"].(map[string]any)
+	if joinObj["allocationId"] == allocID || joinObj["hostConnectionData"] != allocObj["connectionData"] {
+		t.Fatalf("POST /v1/join bad client allocation or hostConnectionData: %v", joinObj)
+	}
+	joinKey, err := base64.StdEncoding.DecodeString(joinObj["key"].(string))
+	if err != nil || len(joinKey) != 64 {
+		t.Fatalf("join key must be 64 bytes: %v %d", err, len(joinKey))
 	}
 
 	// Unity QoS Discovery returns data.servers[*].region and endpoints.

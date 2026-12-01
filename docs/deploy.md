@@ -2,7 +2,7 @@
 
 ## Image
 
-Built from `Dockerfile`: `golang:1.27-alpine` compiles `/ugsd` with `CGO_ENABLED=0`, which is copied into `gcr.io/distroless/static` and run as `nonroot:nonroot`. Image `ghcr.io/openpak/ugs`. The image exposes TCP 22680 and 22681, with `/ugsd` as the entrypoint.
+Built from `Dockerfile`: `golang:1.27-alpine` compiles `/ugsd` with `CGO_ENABLED=0`, which is copied into `gcr.io/distroless/static` and run as `nonroot:nonroot`. Image `ghcr.io/openpak/ugs`. The image exposes TCP 22680 and 22681 plus UDP 37000 (Unity Relay) and UDP 37001 (Unity QoS), with `/ugsd` as the entrypoint.
 
 ## Configuration
 
@@ -11,7 +11,9 @@ Flags: `-addr` (default `:22680`, HTTP; Traefik terminates guest TLS in front) a
 | Variable | What |
 | --- | --- |
 | `UGS_DATABASE_URL` | Postgres DSN (required; schema `ugs`, pool of 2). Everything is stored there: signing key, players, sessions, lobbies, tickets, allocations |
-| `UGS_RELAY_HOST`, `UGS_RELAY_PORT` | the relay transport endpoint handed to clients. Unset: allocations answer 503 and matchmaker tickets stay in progress |
+| `UGS_RELAY_HOST` | public IPv4 advertised in Relay allocations, QoS discovery, and matchmaker assignments. When set, `ugsd` binds the Unity Relay and QoS UDP listeners. Unset: allocations and QoS discovery answer 503 and matchmaker tickets stay in progress |
+| `UGS_RELAY_PORT` | UDP port for the Unity Relay transport (default `37000` when `UGS_RELAY_HOST` is set) |
+| `UGS_QOS_PORT` | UDP port for the Unity QoS latency probe responder (default `37001` when `UGS_RELAY_HOST` is set) |
 | `UGS_REGION` | relay region name (default `openpak`) |
 
 Nothing is forwarded to Unity. A host or path that is not served answers 404 and is logged as `ugs unserved` with the path shape and query key names only.
@@ -25,7 +27,7 @@ go test ./...
 
 ## Publishing
 
-A `v*.*.*` tag publishes `ghcr.io/openpak/ugs:latest` (amd64 and arm64); the box runs it from the quadlet `openpak-ugs` (AutoUpdate=registry). Traefik routes the seven hostnames (SNI) to port 22680 with one OpenPak-CA leaf (`ugs.pem`); the Switch profile lists `.unity.com` and `.unity3d.com` (signed ceiling). The relay transport is not part of this service yet.
+A `v*.*.*` tag publishes `ghcr.io/openpak/ugs:latest` (amd64 and arm64); the box runs it from the quadlet `openpak-ugs` (AutoUpdate=registry). Traefik routes the seven hostnames (SNI) to port 22680 with one OpenPak-CA leaf (`ugs.pem`); the Switch profile lists `.unity.com` and `.unity3d.com` (signed ceiling). To enable Relay and QoS on a host, publish UDP `37000:37000/udp` and `37001:37001/udp` in the container unit, open UDP 37000 and 37001 in the host firewall/NSG, and set `UGS_RELAY_HOST=<public-ipv4>` (optionally `UGS_RELAY_PORT` and `UGS_QOS_PORT`).
 
 ## Account erasure
 

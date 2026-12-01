@@ -92,9 +92,11 @@ func TestAuthLobbyRelayMatch(t *testing.T) {
 		t.Fatalf("allocate: %d %v", code, al)
 	}
 	allocID := al["id"].(string)
+	hostConnData := al["allocation"].(map[string]any)["connectionData"].(string)
 	_, jc := call(t, s, HostRelay, "POST", "/v1/join-codes", a, map[string]any{"allocationId": allocID})
 	code, j := call(t, s, HostRelay, "POST", "/v1/join", b, map[string]any{"joinCode": strings.ToLower(jc["joinCode"].(string))})
-	if code != 200 || j["allocation"].(map[string]any)["allocationId"] != allocID {
+	ja := j["allocation"].(map[string]any)
+	if code != 200 || ja["allocationId"] == "" || ja["allocationId"] == allocID || ja["hostConnectionData"] != hostConnData {
 		t.Fatalf("join relay: %d %v", code, j)
 	}
 

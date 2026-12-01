@@ -6,25 +6,32 @@ Unity hostnames the service answers. The first six were measured on Gang Beasts 
 
 - `player-auth.services.api.unity.com`: anonymous sign-in, session refresh, external-token (every console is a new anonymous player), link/unlink, `GET /v1/users/{id}`. The idToken is an HS256 JWT (`sub` = player id) the other hosts check as `Authorization: Bearer`.
 - `lobby.services.api.unity.com`: `/v1/lobbies` (and under `/lobby/v1`): create, get, update, delete, heartbeat, join by id/code, quickjoin, query, player update/leave. Lobbies without a heartbeat for 60 s drop out of queries.
-- `relay-allocations.services.api.unity.com`: allocations, join codes, join, regions. 503 until `UGS_RELAY_HOST` is set.
-- `qos-discovery.services.api.unity.com`: `GET /v1/qos-servers`.
+- `relay-allocations.services.api.unity.com`: `POST /v1/allocate` (201), `POST /v1/joincode` (200), `POST /v1/join` (200), `GET /v1/regions` (200). 503 until `UGS_RELAY_HOST` is set. Allocations issue 16-byte UUID `allocationIdBytes`, 16-byte `connectionData`, and 64-byte HMAC keys, and advertise `udp` and `dtls` endpoints on `UGS_RELAY_PORT` with `secure: false` so clients use plain UDP with HMAC-SHA256 `BIND` authentication. `POST /v1/join` issues a distinct client `allocationId`, `connectionData`, and 64-byte `key`, alongside the host's `connectionData` as `hostConnectionData`.
+- `qos-discovery.services.api.unity.com`: `GET /v1/servers`, `GET /v1/services/{service}/servers`, `GET /v1/qos-servers` (200). Advertises `endpoints: ["<UGS_RELAY_HOST>:<UGS_QOS_PORT>"]` for UDP QoS latency probing; 503 until `UGS_RELAY_HOST` is set.
 - `matchmaker.services.api.unity.com`: `/v1|v2/tickets` create, poll, delete. Two or more waiting tickets of a queue (or one waiting 20 s) form a match whose assignment is the relay endpoint.
-- `wire.unity3d.com`: configuration and analytics sink; accepted and dropped, nothing stored.
-- `multiplay.services.api.unity.com`: no dedicated servers are run; every call is 404 and logged.
+- `wire.unity3d.com`: RFC 6455 WebSocket (`/v2/ws`, Centrifuge v4 JSON protocol) for lobby event subscriptions; plain HTTP POSTs are accepted and dropped (204).
+- `multiplay.services.api.unity.com`: `GET /v1/fleets/{fleetId}/qos-regions` (200 JSON array); dedicated server allocation endpoints remain unserved (404, logged).
+
+## UDP transports
+
+When `UGS_RELAY_HOST` is set, `ugsd` runs two UDP listeners alongside the HTTP server (wire layouts verified against Unity's public Relay message protocol documentation and Gang Beasts v1.28.1):
+
+- **Unity QoS UDP (`UGS_QOS_PORT`, default `37001`)**:
+  - Request: `[0] = 0x59`, `[1] = version<<4 | flowControl` (version `0`), `[2] = len(title)+1`, `[3..3+T-1] = title` (`T = max(0, [2]-1)`), followed by 1-byte `sequence`, 2-byte little-endian `identifier`, and 8-byte little-endian `timestamp`.
+  - Response (13 bytes): `[0] = 0x95`, `[1] = 0x00` (version `0`, no flow-control backoff), `[2] = sequence`, `[3..4] = identifier` (LE), `[5..12] = timestamp` (LE).
+- **Unity Relay UDP (`UGS_RELAY_PORT`, default `37000`)**:
+  - Every packet begins with the 4-byte header `[0xDA, 0x72, 0x00, type]`:
+    - `0` (`Bind`, client -> server): `acceptMode(1) || nonce(2 LE) || connDataLen(1) || connData(L) || hmacSHA256(32)` computed with the 64-byte allocation key over all bytes preceding the HMAC. Validated binds reply with 4-byte `BindReceived` (`[0xDA, 0x72, 0x00, 0x01]`).
+    - `2` (`Ping`, bidirectional, 22 bytes): `fromAllocID(16) || seq(2)`. Refreshes server idle tracking and echoes back to keep client receive timers alive.
+    - `3` (`ConnectRequest`, client -> server): `fromAllocID(16) || toConnDataLen(1) || toConnData(L)`. Links the requesting client to the bound target host and replies to the requester with 36-byte `Accepted` (`[0xDA, 0x72, 0x00, 0x06] || hostAllocID(16) || clientAllocID(16)`).
+    - `10` (`Relay`, bidirectional): `fromAllocID(16) || toAllocID(16) || dataLen(2 BE) || payload(dataLen)`. Forwarded verbatim between linked bound peers.
+    - `9` (`Disconnect`, bidirectional, 36 bytes): `fromAllocID(16) || toAllocID(16)`. Removes the peer link and forwards to the target peer.
+    - `11` (`Close`, client -> server, 20 bytes): `allocID(16)`. Unbinds the sender and sends `Disconnect` to its linked peers.
+    - `12` (`Error`, server -> client, 21 bytes): `allocID(16) || errorCode(1)`.
 
 ## Status of the shapes
 
-Request and response shapes come from Unity's public REST documentation, not from a capture of the game; the first Harbor run against this service will show which paths and fields the game really uses (`ugs unserved` lines list every miss). Open, and needing a capture: the exact path and field set per host as the game sends them (decrypted TLS plaintext of the seven hosts, kept outside the repository), and the UDP relay transport (handshake and framing the client speaks to the endpoint it is handed). Until the relay transport exists, a match can be formed but a player cannot connect through it.
-
-## Shared connectivity
-
-Relay transport does not live here. When this backend serves relay allocations, each allocation
-becomes a participant lease in the shared [`connectivity`](https://github.com/openpak/connectivity)
-service (namespace `ugs`, one lease per authenticated player per connection generation, even
-behind a shared public IP). Same-household pairs get a verified native pair relay whose endpoint
-is what the clients are handed; TURN credentials come from `POST /v1/ice`. The Unity relay
-handshake the client already speaks is the native verification path: no bind without destination
-proof.
+REST routes, HTTP status codes, Wire WebSocket framing, QoS UDP probe framing, and Unity Relay UDP framing have been verified against Gang Beasts v1.28.1 and Unity's public documentation. Any unserved HTTP path answers 404 and is logged by shape (`ugs unserved`: host, method, path shape, query key names).
 
 ## Captures
 
