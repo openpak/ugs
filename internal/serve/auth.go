@@ -10,7 +10,13 @@ func (s *Server) user(id string) map[string]any {
 }
 
 func (s *Server) signIn(w http.ResponseWriter, r *http.Request, player, session string) {
-	writeJSON(w, 200, map[string]any{"idToken": s.mint(player), "sessionToken": session, "expiresIn": int(s.cfg.TokenTTL.Seconds()), "user": s.user(player)})
+	writeJSON(w, 200, map[string]any{
+		"userId":       player,
+		"idToken":      s.mint(player),
+		"sessionToken": session,
+		"expiresIn":    int(s.cfg.TokenTTL.Seconds()),
+		"user":         s.user(player),
+	})
 }
 
 // auth: anonymous sign-in, session refresh and the external-token exchange (every console is

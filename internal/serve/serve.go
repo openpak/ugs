@@ -9,6 +9,7 @@
 package serve
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -143,6 +144,19 @@ func (s *statusWriter) Write(b []byte) (int, error) {
 	return s.ResponseWriter.Write(b)
 }
 
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+func (s *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := s.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijack not supported")
+	}
+	if s.status == 0 {
+		s.status = http.StatusSwitchingProtocols
+	}
+	return h.Hijack()
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -178,7 +192,13 @@ func (s *Server) mint(player string) string {
 	enc := base64.RawURLEncoding
 	head := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	now := time.Now()
-	body, _ := json.Marshal(map[string]any{"sub": player, "iss": "https://" + HostAuth, "iat": now.Unix(), "exp": now.Add(s.cfg.TokenTTL).Unix()})
+	body, _ := json.Marshal(map[string]any{
+		"sub": player,
+		"iss": "https://" + HostAuth,
+		"aud": []string{"upid:openpak", "envId:production"},
+		"iat": now.Unix(),
+		"exp": now.Add(s.cfg.TokenTTL).Unix(),
+	})
 	in := head + "." + enc.EncodeToString(body)
 	m := hmac.New(sha256.New, s.key)
 	m.Write([]byte(in))
@@ -231,20 +251,6 @@ func notFound(mux *http.ServeMux) *http.ServeMux {
 	return mux
 }
 
-// ---- wire and multiplay ----
-
-// wire.unity3d.com is Unity's configuration and analytics sink: accept and drop, store nothing.
-func (s *Server) wire() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		if r.Method == http.MethodGet {
-			writeJSON(w, 200, map[string]any{})
-			return
-		}
-		w.WriteHeader(204)
-	})
-}
-
 // multiplay serves fleet QoS region discovery (used by Gang Beasts v1.28.1 before matchmaking);
 // dedicated game server allocation endpoints remain unserved (404, logged).
 func (s *Server) multiplay() http.Handler {
@@ -253,9 +259,11 @@ func (s *Server) multiplay() http.Handler {
 		if s.noRelay(w) {
 			return
 		}
-		writeJSON(w, 200, map[string]any{
-			"regions": []any{map[string]any{"id": s.cfg.Region, "name": "OpenPak"}},
-		})
+		writeJSON(w, 200, []any{map[string]any{
+			"MultiplayRegionId":   s.cfg.Region,
+			"MultiplayRegionName": "OpenPak",
+			"QoSRegionId":         s.cfg.Region,
+		}})
 	})
 	return notFound(mux)
 }

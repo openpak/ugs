@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -24,7 +25,24 @@ func lobbyCode() string {
 	return string(b)
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
+
+// mergeData applies a Unity Lobby data patch to an existing data map:
+// non-nil entries upsert keys; nil entries remove keys.
+func mergeData(existing, patch map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range existing {
+		out[k] = v
+	}
+	for k, v := range patch {
+		if v == nil {
+			delete(out, k)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
 
 func (s *Server) loadLobby(r *http.Request, id string) (store.Doc, map[string]any, bool) {
 	d, err := s.db.GetLobby(r.Context(), id)
@@ -134,8 +152,10 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	writeJSON(w, statusCode, m)
 }
 
-func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d store.Doc, m map[string]any) {
-	in := readJSON(r)
+func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d store.Doc, m, in map[string]any) {
+	if in == nil {
+		in = readJSON(r)
+	}
 	players, _ := m["players"].([]any)
 	for _, x := range players {
 		if x.(map[string]any)["id"] == p {
@@ -167,10 +187,14 @@ func (s *Server) updateLobby(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 	in := readJSON(r)
-	for _, k := range []string{"name", "isPrivate", "isLocked", "data"} {
+	for _, k := range []string{"name", "isPrivate", "isLocked"} {
 		if v, ok := in[k]; ok {
 			m[k] = v
 		}
+	}
+	if patch, ok := in["data"].(map[string]any); ok {
+		cur, _ := m["data"].(map[string]any)
+		m["data"] = mergeData(cur, patch)
 	}
 	if v := num(in, "maxPlayers", 0); v > 0 {
 		m["maxPlayers"] = float64(v)
@@ -226,13 +250,14 @@ func (s *Server) queryLobbies(w http.ResponseWriter, r *http.Request, p string) 
 }
 
 func (s *Server) quickJoinLobby(w http.ResponseWriter, r *http.Request, p string) {
+	in := readJSON(r)
 	docs, _ := s.db.PublicLobbies(r.Context(), time.Now().Unix()-lobbyTTL, 50)
 	for _, d := range docs {
 		m := map[string]any{}
 		if json.Unmarshal(d.Body, &m) != nil || m["isLocked"] == true || m["availableSlots"].(float64) < 1 {
 			continue
 		}
-		s.joinLobby(w, r, p, d, m)
+		s.joinLobby(w, r, p, d, m, in)
 		return
 	}
 	writeErr(w, 404, "no lobby to join")
@@ -282,10 +307,14 @@ func (s *Server) updatePlayer(w http.ResponseWriter, r *http.Request, p string) 
 	in := readJSON(r)
 	for _, x := range m["players"].([]any) {
 		if pl := x.(map[string]any); pl["id"] == pid {
-			for _, k := range []string{"data", "allocationId", "connectionInfo"} {
+			for _, k := range []string{"allocationId", "connectionInfo"} {
 				if v, ok := in[k]; ok {
 					pl[k] = v
 				}
+			}
+			if patch, ok := in["data"].(map[string]any); ok {
+				cur, _ := pl["data"].(map[string]any)
+				pl["data"] = mergeData(cur, patch)
 			}
 			pl["lastUpdated"] = now()
 		}
@@ -303,20 +332,46 @@ func (s *Server) lobbyToken(w http.ResponseWriter, r *http.Request, p string) {
 		writeErr(w, 404, "lobby not found")
 		return
 	}
+	b, _ := io.ReadAll(r.Body)
+	var types []string
+	var list []struct {
+		TokenType string `json:"tokenType"`
+	}
+	if json.Unmarshal(b, &list) == nil {
+		for _, item := range list {
+			if item.TokenType != "" {
+				types = append(types, item.TokenType)
+			}
+		}
+	} else {
+		var single struct {
+			TokenType string `json:"tokenType"`
+		}
+		if json.Unmarshal(b, &single) == nil && single.TokenType != "" {
+			types = append(types, single.TokenType)
+		}
+	}
+	if len(types) == 0 {
+		types = []string{"wireJoin"}
+	}
 	tok := s.mint(p)
 	uri := "lobby-" + id
-	writeJSON(w, 200, map[string]any{"tokenValue": tok, "token": tok, "uri": uri, "channel": uri})
+	out := map[string]any{}
+	for _, t := range types {
+		out[t] = map[string]any{"tokenValue": tok, "uri": uri}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("POST "+pre+"/create", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
-		s.createLobby(w, r, p, 200)
+		s.createLobby(w, r, p, 201)
 	}))
 	mux.HandleFunc("POST "+pre+"/createorjoin", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		in := readJSON(r)
 		if id := str(in, "id"); id != "" {
 			if d, m, ok := s.loadLobby(r, id); ok {
-				s.joinLobby(w, r, p, d, m)
+				s.joinLobby(w, r, p, d, m, in)
 				return
 			}
 		}
@@ -356,7 +411,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 			writeErr(w, 404, "lobby not found")
 			return
 		}
-		s.joinLobby(w, r, p, d, m)
+		s.joinLobby(w, r, p, d, m, in)
 	}))
 	mux.HandleFunc("GET "+pre+"/joined", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		ids, err := s.db.JoinedLobbies(r.Context(), p, time.Now().Unix()-lobbyTTL)
@@ -384,6 +439,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 		}
 		writeJSON(w, 200, view(m, p))
 	}))
+	mux.HandleFunc("POST "+pre+"/{id}", s.authed(s.updateLobby))
 	mux.HandleFunc("PUT "+pre+"/{id}", s.authed(s.updateLobby))
 	mux.HandleFunc("DELETE "+pre+"/{id}", s.authed(s.deleteLobby))
 	mux.HandleFunc("POST "+pre+"/{id}/heartbeat", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
@@ -399,7 +455,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 			writeErr(w, 404, "lobby not found")
 			return
 		}
-		s.joinLobby(w, r, p, d, m)
+		s.joinLobby(w, r, p, d, m, nil)
 	}))
 	mux.HandleFunc("POST "+pre+"/{id}/reconnect", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		_, m, ok := s.loadLobby(r, r.PathValue("id"))
@@ -429,6 +485,7 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 		}
 		writeJSON(w, 200, view(m, p))
 	}))
+	mux.HandleFunc("POST "+pre+"/lobbies/{id}", s.authed(s.updateLobby))
 	mux.HandleFunc("PUT "+pre+"/lobbies/{id}", s.authed(s.updateLobby))
 	mux.HandleFunc("DELETE "+pre+"/lobbies/{id}", s.authed(s.deleteLobby))
 	mux.HandleFunc("POST "+pre+"/lobbies/{id}/heartbeat", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
@@ -444,7 +501,7 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 			writeErr(w, 404, "lobby not found")
 			return
 		}
-		s.joinLobby(w, r, p, d, m)
+		s.joinLobby(w, r, p, d, m, nil)
 	}))
 	mux.HandleFunc("POST "+pre+"/lobbies/join", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		in := readJSON(r)
@@ -460,7 +517,7 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 			writeErr(w, 404, "lobby not found")
 			return
 		}
-		s.joinLobby(w, r, p, d, m)
+		s.joinLobby(w, r, p, d, m, in)
 	}))
 	mux.HandleFunc("POST "+pre+"/lobbies/quickjoin", s.authed(s.quickJoinLobby))
 	mux.HandleFunc("POST "+pre+"/lobbies/query", s.authed(s.queryLobbies))

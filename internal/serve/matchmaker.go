@@ -34,7 +34,7 @@ func (s *Server) matchmaker() http.Handler {
 				writeErr(w, 500, "internal error")
 				return
 			}
-			writeJSON(w, 200, map[string]any{"id": t.ID})
+			writeJSON(w, 201, map[string]any{"id": t.ID})
 		}))
 		ticketStatus := func(w http.ResponseWriter, r *http.Request, p, id string) {
 			t, err := s.db.GetTicket(r.Context(), id)
@@ -52,23 +52,21 @@ func (s *Server) matchmaker() http.Handler {
 			}
 			if match == "" {
 				writeJSON(w, 200, map[string]any{
-					"id":         t.ID,
-					"type":       "MultiplayAssignment",
-					"value":      map[string]any{"status": "InProgress", "message": ""},
-					"assignment": map[string]any{"status": "InProgress"},
+					"assignmentType": "MultiplayAssignment",
+					"status":         "InProgress",
+					"message":        "",
+					"assignment":     map[string]any{"status": "InProgress"},
 				})
 				return
 			}
 			conn := fmt.Sprintf("%s:%d", s.cfg.RelayHost, s.cfg.RelayPort)
 			writeJSON(w, 200, map[string]any{
-				"id":   t.ID,
-				"type": "MultiplayAssignment",
-				"value": map[string]any{
-					"status":  "Found",
-					"matchId": match,
-					"ip":      s.cfg.RelayHost,
-					"port":    s.cfg.RelayPort,
-				},
+				"assignmentType": "MultiplayAssignment",
+				"status":         "Found",
+				"matchId":        match,
+				"ip":             s.cfg.RelayHost,
+				"port":           s.cfg.RelayPort,
+				"message":        "",
 				"assignment": map[string]any{
 					"assignmentType": "CONNECTION",
 					"status":         "Found",
@@ -76,6 +74,16 @@ func (s *Server) matchmaker() http.Handler {
 					"matchId":        match,
 				},
 			})
+		}
+		deleteTicket := func(w http.ResponseWriter, r *http.Request, p, id string) {
+			if id == "" {
+				writeErr(w, 400, "missing id")
+				return
+			}
+			if t, err := s.db.GetTicket(r.Context(), id); err == nil && t.Player == p {
+				_ = s.db.DeleteTicket(r.Context(), t.ID)
+			}
+			writeJSON(w, 200, map[string]any{})
 		}
 		mux.HandleFunc("GET "+pre+"/tickets/status", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 			id := r.URL.Query().Get("id")
@@ -88,11 +96,11 @@ func (s *Server) matchmaker() http.Handler {
 		mux.HandleFunc("GET "+pre+"/tickets/{id}", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 			ticketStatus(w, r, p, r.PathValue("id"))
 		}))
+		mux.HandleFunc("DELETE "+pre+"/tickets", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
+			deleteTicket(w, r, p, r.URL.Query().Get("id"))
+		}))
 		mux.HandleFunc("DELETE "+pre+"/tickets/{id}", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
-			if t, err := s.db.GetTicket(r.Context(), r.PathValue("id")); err == nil && t.Player == p {
-				_ = s.db.DeleteTicket(r.Context(), t.ID)
-			}
-			w.WriteHeader(204)
+			deleteTicket(w, r, p, r.PathValue("id"))
 		}))
 	}
 	return notFound(mux)

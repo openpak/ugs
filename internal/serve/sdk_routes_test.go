@@ -1,11 +1,15 @@
 package serve
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"openpak/ugs/internal/store"
 )
@@ -172,25 +176,86 @@ func TestUnitySDKRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, aid := signIn(t, s)
+
+	// Auth SignInResponse must include top-level userId (AuthenticationServiceInternal.CompleteSignIn
+	// passes SignInResponse.UserId to PlayerIdComponent.SetPlayerId) and JWT aud with envId:.
+	code, authOut := call(t, s, HostAuth, "POST", "/v1/authentication/anonymous", "", nil)
+	if code != 200 || authOut["userId"] == "" || authOut["userId"] != authOut["user"].(map[string]any)["id"] {
+		t.Fatalf("POST /v1/authentication/anonymous: %d %v", code, authOut)
+	}
+	a, aid := authOut["idToken"].(string), authOut["userId"].(string)
+	jwtParts := strings.Split(a, ".")
+	rawClaims, err := base64.RawURLEncoding.DecodeString(jwtParts[1])
+	if err != nil {
+		t.Fatalf("decode jwt claims: %v", err)
+	}
+	var claims struct {
+		Aud []string `json:"aud"`
+	}
+	if json.Unmarshal(rawClaims, &claims) != nil || len(claims.Aud) < 2 || claims.Aud[1] != "envId:production" {
+		t.Fatalf("jwt aud missing envId:production: %s", string(rawClaims))
+	}
 	b, bid := signIn(t, s)
 
-	// Gang Beasts v1.28.1 Unity Lobby SDK v1 direct routes (/v1/create, /v1/joinbycode, /v1/joined, /v1/{id}/tokens, etc.)
-	code, lob := call(t, s, HostLobby, "POST", "/v1/create", a, map[string]any{"name": "gb-party", "maxPlayers": 4})
-	if code != 200 || lob["hostId"] != aid || lob["upid"] == "" || lob["environmentId"] == "" {
+	// Gang Beasts v1.28.1 Unity Lobby SDK v1 direct routes:
+	// POST /v1/create MUST return HTTP 201 (LobbyApiClient.CreateLobbyAsync only maps "201" -> Lobby).
+	code, lob := call(t, s, HostLobby, "POST", "/v1/create", a, map[string]any{
+		"name":       "gb-party",
+		"maxPlayers": 4,
+		"data":       map[string]any{"Crossplay": map[string]any{"value": "enabled", "visibility": "public"}},
+		"player":     map[string]any{"data": map[string]any{"DisplayName": map[string]any{"value": "Host", "visibility": "member"}}},
+	})
+	if code != 201 || lob["hostId"] != aid || lob["upid"] == "" || lob["environmentId"] == "" {
 		t.Fatalf("POST /v1/create: %d %v", code, lob)
 	}
 	id := lob["id"].(string)
 	lcode := lob["lobbyCode"].(string)
 
-	if code, out := call(t, s, HostLobby, "POST", "/v1/"+id+"/tokens", a, map[string]any{"tokenType": "wireJoin"}); code != 200 || out["tokenValue"] == "" || out["uri"] != "lobby-"+id {
+	// POST /v1/{id}/tokens takes List<TokenRequest> and returns Dictionary<string, TokenData>.
+	if code, out := call(t, s, HostLobby, "POST", "/v1/"+id+"/tokens", a, []map[string]any{{"tokenType": "wireJoin"}}); code != 200 {
 		t.Fatalf("POST /v1/{id}/tokens: %d %v", code, out)
+	} else {
+		wj, ok := out["wireJoin"].(map[string]any)
+		if !ok || wj["tokenValue"] == "" || wj["uri"] != "lobby-"+id {
+			t.Fatalf("POST /v1/{id}/tokens wireJoin entry: %v", out)
+		}
 	}
-	if code, out := call(t, s, HostLobby, "POST", "/v1/joinbycode", b, map[string]any{"lobbyCode": strings.ToLower(lcode)}); code != 200 || out["availableSlots"].(float64) != 2 {
+
+	// POST /v1/{id} (UpdateLobbyAsync uses POST, not PUT) merges lobby data without wiping Crossplay.
+	code, upd := call(t, s, HostLobby, "POST", "/v1/"+id, a, map[string]any{
+		"data": map[string]any{"RelayJoinCode": map[string]any{"value": "ABC123", "visibility": "member"}},
+	})
+	if code != 200 {
+		t.Fatalf("POST /v1/{id}: %d %v", code, upd)
+	}
+	ld := upd["data"].(map[string]any)
+	if ld["Crossplay"] == nil || ld["RelayJoinCode"] == nil {
+		t.Fatalf("POST /v1/{id} did not merge data: %v", ld)
+	}
+
+	if code, out := call(t, s, HostLobby, "POST", "/v1/joinbycode", b, map[string]any{
+		"lobbyCode": strings.ToLower(lcode),
+		"player":    map[string]any{"data": map[string]any{"DisplayName": map[string]any{"value": "Guest", "visibility": "member"}}},
+	}); code != 200 || out["availableSlots"].(float64) != 2 {
 		t.Fatalf("POST /v1/joinbycode: %d %v", code, out)
 	}
-	if code, out := call(t, s, HostLobby, "POST", "/v1/"+id+"/players/"+bid, b, map[string]any{"allocationId": "alloc-1"}); code != 200 || out["id"] != id {
-		t.Fatalf("POST /v1/{id}/players/{pid}: %d %v", code, out)
+	// POST /v1/{id}/players/{pid} merges player data without wiping DisplayName.
+	code, pu := call(t, s, HostLobby, "POST", "/v1/"+id+"/players/"+bid, b, map[string]any{
+		"allocationId": "alloc-1",
+		"data":         map[string]any{"LastUpdated": map[string]any{"value": "2026-12-01T00:00:00Z", "visibility": "member"}},
+	})
+	if code != 200 || pu["id"] != id {
+		t.Fatalf("POST /v1/{id}/players/{pid}: %d %v", code, pu)
+	}
+	var guestData map[string]any
+	for _, x := range pu["players"].([]any) {
+		pm := x.(map[string]any)
+		if pm["id"] == bid {
+			guestData = pm["data"].(map[string]any)
+		}
+	}
+	if guestData["DisplayName"] == nil || guestData["LastUpdated"] == nil {
+		t.Fatalf("POST /v1/{id}/players/{pid} did not merge player data: %v", guestData)
 	}
 
 	// GET /v1/joined and GET /v1/hosted return JSON arrays of lobby IDs.
@@ -219,37 +284,180 @@ func TestUnitySDKRoutes(t *testing.T) {
 		t.Fatalf("POST /v1/{id}/reconnect: %d", code)
 	}
 
-	// Unity Relay SDK v1 paths (/v1/allocate, /v1/joincode, /v1/join)
+	// Unity Relay SDK v1 paths: POST /v1/allocate returns 201 with meta/data/UUID/reliable.
 	code, al := call(t, s, HostRelay, "POST", "/v1/allocate", a, map[string]any{"maxConnections": 8})
-	if code != 200 || al["id"] == "" {
+	if code != 201 || al["id"] == "" || al["meta"] == nil {
 		t.Fatalf("POST /v1/allocate: %d %v", code, al)
 	}
 	allocID := al["id"].(string)
+	if len(allocID) != 36 || strings.Count(allocID, "-") != 4 {
+		t.Fatalf("allocationId not UUID: %q", allocID)
+	}
+	allocObj := al["data"].(map[string]any)["allocation"].(map[string]any)
+	allocBytes, err := base64.StdEncoding.DecodeString(allocObj["allocationIdBytes"].(string))
+	if err != nil || len(allocBytes) != 16 {
+		t.Fatalf("allocationIdBytes invalid: %v %d", err, len(allocBytes))
+	}
+	ep0 := allocObj["serverEndpoints"].([]any)[0].(map[string]any)
+	if _, hasRel := ep0["reliable"]; !hasRel {
+		t.Fatalf("RelayServerEndpoint missing required reliable field: %v", ep0)
+	}
 	code, jc := call(t, s, HostRelay, "POST", "/v1/joincode", a, map[string]any{"allocationId": allocID})
-	if code != 200 || jc["joinCode"] == "" {
+	if code != 200 || jc["joinCode"] == "" || jc["meta"] == nil || jc["links"] == nil {
 		t.Fatalf("POST /v1/joincode: %d %v", code, jc)
 	}
 
-	// Unity QoS Discovery & Multiplay fleet QoS paths
-	for _, ep := range []struct{ host, path string }{
-		{HostQoS, "/v1/servers"},
-		{HostQoS, "/v1/services/relay/servers"},
-		{HostMultiplay, "/v1/fleets/aa7c2580-5a72-11e7-9684-0242ac110009/qos-regions"},
-	} {
-		if code, out := call(t, s, ep.host, "GET", ep.path, a, nil); code != 200 {
-			t.Fatalf("GET %s%s: %d %v", ep.host, ep.path, code, out)
+	// Unity QoS Discovery returns data.servers[*].region and endpoints.
+	for _, path := range []string{"/v1/servers", "/v1/services/relay/servers"} {
+		code, out := call(t, s, HostQoS, "GET", path, a, nil)
+		if code != 200 {
+			t.Fatalf("GET %s%s: %d %v", HostQoS, path, code, out)
+		}
+		srvs := out["data"].(map[string]any)["servers"].([]any)
+		if srvs[0].(map[string]any)["region"] != "openpak" {
+			t.Fatalf("GET %s missing required region: %v", path, out)
 		}
 	}
 
-	// Unity Matchmaker SDK v2 (/v2/tickets + /v2/tickets/status?id=...)
-	_, ta := call(t, s, HostMatchmaker, "POST", "/v2/tickets", a, map[string]any{"queueName": "melee"})
-	_, tb := call(t, s, HostMatchmaker, "POST", "/v2/tickets", b, map[string]any{"queueName": "melee"})
-	code, st := call(t, s, HostMatchmaker, "GET", "/v2/tickets/status?id="+ta["id"].(string), a, nil)
-	val, _ := st["value"].(map[string]any)
-	if code != 200 || st["type"] != "MultiplayAssignment" || val["status"] != "Found" || val["ip"] != "203.0.113.9" {
-		t.Fatalf("GET /v2/tickets/status: %d %v", code, st)
+	// Multiplay fleet QoS regions returns a top-level JSON array of MultiplayQoSRegions.
+	{
+		req := httptest.NewRequest("GET", "/v1/fleets/aa7c2580-5a72-11e7-9684-0242ac110009/qos-regions", nil)
+		req.Host = HostMultiplay
+		req.Header.Set("Authorization", "Bearer "+a)
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		var regions []map[string]any
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &regions) != nil || len(regions) != 1 || regions[0]["QoSRegionId"] != "openpak" {
+			t.Fatalf("GET qos-regions: %d %s", rec.Code, rec.Body.String())
+		}
 	}
-	if _, ok := tb["id"].(string); !ok {
-		t.Fatalf("tb missing id: %v", tb)
+
+	// Unity Matchmaker SDK v2: POST returns 201, status returns top-level MultiplayAssignment, DELETE ?id= returns 200.
+	code, ta := call(t, s, HostMatchmaker, "POST", "/v2/tickets", a, map[string]any{"queueName": "melee"})
+	if code != 201 || ta["id"] == "" {
+		t.Fatalf("POST /v2/tickets (a): %d %v", code, ta)
+	}
+	code, stWait := call(t, s, HostMatchmaker, "GET", "/v2/tickets/status?id="+ta["id"].(string), a, nil)
+	if code != 200 || stWait["assignmentType"] != "MultiplayAssignment" || stWait["status"] != "InProgress" {
+		t.Fatalf("GET /v2/tickets/status (waiting): %d %v", code, stWait)
+	}
+	code, tb := call(t, s, HostMatchmaker, "POST", "/v2/tickets", b, map[string]any{"queueName": "melee"})
+	if code != 201 || tb["id"] == "" {
+		t.Fatalf("POST /v2/tickets (b): %d %v", code, tb)
+	}
+	code, st := call(t, s, HostMatchmaker, "GET", "/v2/tickets/status?id="+ta["id"].(string), a, nil)
+	if code != 200 || st["assignmentType"] != "MultiplayAssignment" || st["status"] != "Found" || st["ip"] != "203.0.113.9" {
+		t.Fatalf("GET /v2/tickets/status (found): %d %v", code, st)
+	}
+	if code, _ := call(t, s, HostMatchmaker, "DELETE", "/v2/tickets?id="+ta["id"].(string), a, nil); code != 200 {
+		t.Fatalf("DELETE /v2/tickets?id=: %d", code)
+	}
+}
+
+func TestWireCentrifugeWebSocket(t *testing.T) {
+	s, err := New(context.Background(), newMemStore(), Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(ts.URL, "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+	_, _ = rw.WriteString("GET /v2/ws HTTP/1.1\r\n" +
+		"Host: " + HostWire + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n")
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	statusLine, err := rw.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
+		t.Fatalf("handshake status: %q %v", statusLine, err)
+	}
+	var gotAccept string
+	for {
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+		if strings.HasPrefix(line, "Sec-WebSocket-Accept:") {
+			gotAccept = strings.TrimSpace(strings.TrimPrefix(line, "Sec-WebSocket-Accept:"))
+		}
+	}
+	if gotAccept != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("unexpected Sec-WebSocket-Accept: %q", gotAccept)
+	}
+
+	sendClientText := func(msg string) {
+		t.Helper()
+		payload := []byte(msg)
+		mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+		var hdr []byte
+		hdr = append(hdr, 0x81)
+		if len(payload) < 126 {
+			hdr = append(hdr, 0x80|byte(len(payload)))
+		} else {
+			hdr = append(hdr, 0x80|126, byte(len(payload)>>8), byte(len(payload)))
+		}
+		hdr = append(hdr, mask[:]...)
+		masked := make([]byte, len(payload))
+		for i, b := range payload {
+			masked[i] = b ^ mask[i%4]
+		}
+		if _, err := rw.Write(append(hdr, masked...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := rw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Connect command
+	sendClientText(`{"id":1,"connect":{"token":"tok","subs":{"lobby-abc":{"channel":"lobby-abc","token":"ctok"}}}}`)
+	op, body, err := readWSFrame(rw.Reader)
+	if err != nil || op != 0x1 {
+		t.Fatalf("connect reply frame: op=%d err=%v", op, err)
+	}
+	var rep map[string]any
+	if json.Unmarshal(body, &rep) != nil || rep["id"].(float64) != 1 {
+		t.Fatalf("connect reply: %s", string(body))
+	}
+	connRes := rep["connect"].(map[string]any)
+	if connRes["subs"].(map[string]any)["lobby-abc"] == nil {
+		t.Fatalf("connect subs missing lobby-abc: %s", string(body))
+	}
+
+	// 2. Subscribe command
+	sendClientText(`{"id":2,"subscribe":{"channel":"lobby-xyz","token":"ctok2"}}`)
+	op, body, err = readWSFrame(rw.Reader)
+	if err != nil || op != 0x1 {
+		t.Fatalf("subscribe reply frame: op=%d err=%v", op, err)
+	}
+	rep = map[string]any{}
+	if json.Unmarshal(body, &rep) != nil || rep["id"].(float64) != 2 || rep["subscribe"] == nil {
+		t.Fatalf("subscribe reply: %s", string(body))
+	}
+
+	// 3. Unsubscribe command
+	sendClientText(`{"id":3,"unsubscribe":{"channel":"lobby-xyz"}}`)
+	op, body, err = readWSFrame(rw.Reader)
+	if err != nil || op != 0x1 {
+		t.Fatalf("unsubscribe reply frame: op=%d err=%v", op, err)
+	}
+	rep = map[string]any{}
+	if json.Unmarshal(body, &rep) != nil || rep["id"].(float64) != 3 {
+		t.Fatalf("unsubscribe reply: %s", string(body))
 	}
 }

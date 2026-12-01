@@ -2,6 +2,7 @@ package serve
 
 import (
 	"crypto/rand"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,13 @@ import (
 )
 
 func rnd(n int) []byte { b := make([]byte, n); rand.Read(b); return b }
+
+func uuid4() string {
+	b := rnd(16)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
 
 func joinCode() string {
 	const a = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -23,7 +31,14 @@ func joinCode() string {
 func (s *Server) endpoints() []any {
 	var out []any
 	for _, t := range []string{"udp", "dtls"} {
-		out = append(out, map[string]any{"connectionType": t, "host": s.cfg.RelayHost, "port": s.cfg.RelayPort, "network": "udp", "secure": t == "dtls"})
+		out = append(out, map[string]any{
+			"connectionType": t,
+			"host":           s.cfg.RelayHost,
+			"port":           s.cfg.RelayPort,
+			"network":        "udp",
+			"reliable":       false,
+			"secure":         t == "dtls",
+		})
 	}
 	return out
 }
@@ -38,6 +53,7 @@ func (s *Server) allocation(a store.Allocation) map[string]any {
 }
 
 func hexBytes(h string) ([]byte, error) {
+	h = strings.ToLower(strings.ReplaceAll(h, "-", ""))
 	out := make([]byte, 0, len(h)/2)
 	for i := 0; i+1 < len(h); i += 2 {
 		var v byte
@@ -55,14 +71,17 @@ func hexBytes(h string) ([]byte, error) {
 	return out, nil
 }
 
-// reply answers with the fields at the top level and again under "data", so a client reading
-// either envelope finds them.
+// reply answers with Unity Relay/QoS required envelope fields (meta, links, data) plus top-level
+// mirrors so a client reading either envelope finds them.
 func reply(w http.ResponseWriter, code int, m map[string]any) {
-	out := map[string]any{"data": map[string]any{}}
+	out := map[string]any{
+		"meta":  map[string]any{"requestId": store.ID(8), "status": code},
+		"links": map[string]any{},
+		"data":  m,
+	}
 	for k, v := range m {
 		out[k] = v
 	}
-	out["data"] = m
 	writeJSON(w, code, out)
 }
 
@@ -86,7 +105,7 @@ func (s *Server) relay() http.Handler {
 			in := readJSON(r)
 			id := str(in, "allocationId")
 			if id == "" {
-				id = store.ID(16)
+				id = uuid4()
 			}
 			a := store.Allocation{ID: id, Player: p, JoinCode: joinCode(), Region: s.cfg.Region, MaxConnections: num(in, "maxConnections", 8)}
 			if err := s.db.PutAllocation(r.Context(), a); err != nil {
@@ -104,7 +123,7 @@ func (s *Server) relay() http.Handler {
 		}
 		reply(w, 200, map[string]any{"joinCode": a.JoinCode})
 	})
-	mux.HandleFunc("POST /v1/allocate", allocate(200))
+	mux.HandleFunc("POST /v1/allocate", allocate(201))
 	mux.HandleFunc("POST /v1/allocations", allocate(201))
 	mux.HandleFunc("POST /v1/joincode", joinCodeH)
 	mux.HandleFunc("POST /v1/join-codes", joinCodeH)
@@ -130,7 +149,9 @@ func (s *Server) qos() http.Handler {
 			return
 		}
 		srv := []any{map[string]any{
+			"region":    s.cfg.Region,
 			"regionId":  s.cfg.Region,
+			"services":  []string{"relay", "multiplay"},
 			"ipv4":      s.cfg.RelayHost,
 			"ipv6":      nil,
 			"port":      s.cfg.RelayPort,
