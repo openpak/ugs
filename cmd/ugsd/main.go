@@ -23,6 +23,8 @@ import (
 )
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	addr := flag.String("addr", ":22680", "HTTP listen address (Traefik terminates guest TLS in front)")
 	healthAddr := flag.String("health-addr", ":22681", "health listen address")
 	flag.Parse()
@@ -31,7 +33,7 @@ func main() {
 	if dsn == "" {
 		log.Fatal("UGS_DATABASE_URL is required")
 	}
-	ctx := context.Background()
+	ctx := listeners.ctx
 	db, err := store.Open(ctx, dsn)
 	if err != nil {
 		log.Fatalf("store: %v", err)
@@ -106,7 +108,7 @@ func main() {
 			}
 		}
 	}()
-	go func() {
+	{
 		h := http.NewServeMux()
 		h.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 			c, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -119,10 +121,9 @@ func main() {
 			fmt.Fprint(w, `{"status":"ok"}`)
 		})
 		h.HandleFunc("/internal/accounts/", eraseHandler("ugs", eraseNothing))
-		if err := http.ListenAndServe(*healthAddr, h); err != nil {
-			log.Fatalf("health: %v", err)
-		}
-	}()
+		listeners.listen(&http.Server{Addr: *healthAddr, Handler: h})
+	}
 	log.Printf("ugsd listening %s health %s", *addr, *healthAddr)
-	log.Fatalf("serve: %v", http.ListenAndServe(*addr, srv))
+	listeners.listen(&http.Server{Addr: *addr, Handler: srv})
+	listeners.wait()
 }

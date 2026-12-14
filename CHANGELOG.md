@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.1 — 2026-12-14
+
+- Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+
 ## v0.6.0 — 2026-12-01
 
 - **Unity QoS UDP responder (`internal/qos`) and Unity Relay UDP transport (`internal/relay`) for Gang Beasts v1.28.1 (`openpak/prds#55`):**
