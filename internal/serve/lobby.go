@@ -2,7 +2,9 @@ package serve
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -56,14 +58,22 @@ func (s *Server) loadLobby(r *http.Request, id string) (store.Doc, map[string]an
 	return d, m, true
 }
 
-func (s *Server) saveLobby(r *http.Request, d store.Doc, m map[string]any) error {
+func prepareLobbyDoc(d store.Doc, m map[string]any) store.Doc {
 	players, _ := m["players"].([]any)
 	m["availableSlots"] = int(m["maxPlayers"].(float64)) - len(players)
 	m["lastUpdated"] = now()
 	m["version"] = int(m["version"].(float64)) + 1
 	d.Body, _ = json.Marshal(m)
 	d.Private, _ = m["isPrivate"].(bool)
-	return s.db.PutLobby(r.Context(), d)
+	return d
+}
+
+func (s *Server) saveLobby(r *http.Request, d store.Doc, m map[string]any) error {
+	return s.db.PutLobby(r.Context(), prepareLobbyDoc(d, m))
+}
+
+func (s *Server) insertLobby(r *http.Request, d store.Doc, m map[string]any) error {
+	return s.db.CreateLobby(r.Context(), prepareLobbyDoc(d, m))
 }
 
 func playerObj(id string, in map[string]any) map[string]any {
@@ -145,7 +155,11 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	if m["data"] == nil {
 		m["data"] = map[string]any{}
 	}
-	if err := s.saveLobby(r, store.Doc{ID: id, Code: code, Owner: p}, m); err != nil {
+	if err := s.insertLobby(r, store.Doc{ID: id, Code: code, Owner: p}, m); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "lobby already exists")
+			return
+		}
 		writeErr(w, 500, "internal error")
 		return
 	}
@@ -160,6 +174,17 @@ func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d s
 	for _, x := range players {
 		if x.(map[string]any)["id"] == p {
 			writeJSON(w, 200, view(m, p))
+			return
+		}
+	}
+	if priv, _ := m["isPrivate"].(bool); priv {
+		code := strings.ToUpper(strings.TrimSpace(str(in, "lobbyCode")))
+		want := strings.ToUpper(strings.TrimSpace(d.Code))
+		if want == "" {
+			want = strings.ToUpper(strings.TrimSpace(str(m, "lobbyCode")))
+		}
+		if code == "" || len(code) != len(want) || subtle.ConstantTimeCompare([]byte(code), []byte(want)) != 1 {
+			writeErr(w, http.StatusForbidden, "lobby is private")
 			return
 		}
 	}
@@ -397,7 +422,15 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 		if m["data"] == nil {
 			m["data"] = map[string]any{}
 		}
-		if err := s.saveLobby(r, store.Doc{ID: id, Code: code, Owner: p}, m); err != nil {
+		if err := s.insertLobby(r, store.Doc{ID: id, Code: code, Owner: p}, m); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				if d, existing, ok := s.loadLobby(r, id); ok {
+					s.joinLobby(w, r, p, d, existing, in)
+					return
+				}
+				writeErr(w, http.StatusConflict, "lobby already exists")
+				return
+			}
 			writeErr(w, 500, "internal error")
 			return
 		}

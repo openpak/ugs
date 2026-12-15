@@ -68,6 +68,7 @@ type Store interface {
 	NewPlayer(ctx context.Context) (player, session string, err error)
 	PlayerBySession(ctx context.Context, token string) (string, error)
 	PlayerExists(ctx context.Context, id string) bool
+	CreateLobby(ctx context.Context, l store.Doc) error
 	PutLobby(ctx context.Context, l store.Doc) error
 	GetLobby(ctx context.Context, id string) (store.Doc, error)
 	LobbyByCode(ctx context.Context, code string) (store.Doc, error)

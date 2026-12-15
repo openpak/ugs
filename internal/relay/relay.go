@@ -488,6 +488,9 @@ func (s *Server) handleDisconnect(pkt []byte, src *net.UDPAddr) []outbound {
 	}
 	sender.lastSeen = s.now()
 
+	if _, linked := sender.peers[toID]; !linked {
+		return nil
+	}
 	delete(sender.peers, toID)
 	target, ok := s.byID[toID]
 	if !ok {

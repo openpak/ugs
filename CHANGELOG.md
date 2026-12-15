@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.2 — 2026-12-15
+
+- Prevent `createLobby` from overwriting an existing lobby on a caller-supplied `id` (`CreateLobby` with `ON CONFLICT DO NOTHING`, returning HTTP `409 Conflict`).
+- Enforce `isPrivate` in `joinLobby`, requiring a matching `lobbyCode` (or existing membership) when joining a private lobby by ID and returning HTTP `403 Forbidden` otherwise.
+- Require an active peer link (`sender.peers[toID]`) in UDP Relay `handleDisconnect` before forwarding or tearing down a target peer's connection.
+
 ## v0.6.1 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.

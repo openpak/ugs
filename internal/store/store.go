@@ -14,7 +14,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var ErrNotFound = errors.New("ugs: not found")
+var (
+	ErrNotFound = errors.New("ugs: not found")
+	ErrConflict = errors.New("ugs: conflict")
+)
 
 type Store struct{ pool *pgxpool.Pool }
 
@@ -116,6 +119,18 @@ type Doc struct {
 	Private         bool
 	Body            []byte
 	Created         int64
+}
+
+func (s *Store) CreateLobby(ctx context.Context, l Doc) error {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO ugs.lobbies(id,code,host,doc,private,created,updated) VALUES($1,$2,$3,$4,$5,$6,$6)
+		ON CONFLICT(id) DO NOTHING`, l.ID, l.Code, l.Owner, l.Body, l.Private, now())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) PutLobby(ctx context.Context, l Doc) error {

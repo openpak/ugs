@@ -49,6 +49,13 @@ func (m *memStore) PlayerBySession(_ context.Context, tok string) (string, error
 	return p, nil
 }
 func (m *memStore) PlayerExists(_ context.Context, id string) bool { return m.players[id] }
+func (m *memStore) CreateLobby(_ context.Context, l store.Doc) error {
+	if _, exists := m.lobbies[l.ID]; exists {
+		return store.ErrConflict
+	}
+	m.lobbies[l.ID] = l
+	return nil
+}
 func (m *memStore) PutLobby(_ context.Context, l store.Doc) error {
 	m.lobbies[l.ID] = l
 	return nil
@@ -479,5 +486,82 @@ func TestWireCentrifugeWebSocket(t *testing.T) {
 	rep = map[string]any{}
 	if json.Unmarshal(body, &rep) != nil || rep["id"].(float64) != 3 {
 		t.Fatalf("unsubscribe reply: %s", string(body))
+	}
+}
+
+func TestCreateLobbyRejectsDuplicateID(t *testing.T) {
+	s, err := New(context.Background(), newMemStore(), Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostTok, hostID := signIn(t, s)
+	otherTok, _ := signIn(t, s)
+
+	code, lob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
+		"id":         "fixed-lobby-1",
+		"name":       "original",
+		"maxPlayers": 4,
+	})
+	if code != 201 || lob["hostId"] != hostID {
+		t.Fatalf("first create: %d %v", code, lob)
+	}
+
+	// Second create with the same caller-supplied id must return 409 Conflict without overwriting.
+	code, _ = call(t, s, HostLobby, "POST", "/v1/create", otherTok, map[string]any{
+		"id":         "fixed-lobby-1",
+		"name":       "hijacked",
+		"maxPlayers": 4,
+	})
+	if code != 409 {
+		t.Fatalf("duplicate create status = %d, want 409", code)
+	}
+
+	code, got := call(t, s, HostLobby, "GET", "/v1/fixed-lobby-1", hostTok, nil)
+	if code != 200 || got["hostId"] != hostID || got["name"] != "original" {
+		t.Fatalf("original lobby overwritten: %d %v", code, got)
+	}
+}
+
+func TestJoinPrivateLobbyRequiresCodeOrMembership(t *testing.T) {
+	s, err := New(context.Background(), newMemStore(), Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostTok, _ := signIn(t, s)
+	guestTok, _ := signIn(t, s)
+
+	code, lob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
+		"name":       "secret-room",
+		"maxPlayers": 4,
+		"isPrivate":  true,
+	})
+	if code != 201 {
+		t.Fatalf("create private lobby: %d %v", code, lob)
+	}
+	id := lob["id"].(string)
+	lcode := lob["lobbyCode"].(string)
+
+	// Host (existing member) can re-join by ID without lobbyCode.
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", hostTok, map[string]any{}); code != 200 {
+		t.Fatalf("existing member join status = %d, want 200", code)
+	}
+
+	// Non-member joining private lobby by ID without lobbyCode or with wrong code gets 403.
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{}); code != 403 {
+		t.Fatalf("join private without code status = %d, want 403", code)
+	}
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{"lobbyCode": "WRONGC"}); code != 403 {
+		t.Fatalf("join private with wrong code status = %d, want 403", code)
+	}
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/lobbies/join", guestTok, map[string]any{"lobbyId": id}); code != 403 {
+		t.Fatalf("join private via /v1/lobbies/join by id status = %d, want 403", code)
+	}
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/createorjoin", guestTok, map[string]any{"id": id, "maxPlayers": 4}); code != 403 {
+		t.Fatalf("createorjoin private without code status = %d, want 403", code)
+	}
+
+	// Non-member supplying the matching lobbyCode succeeds.
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{"lobbyCode": lcode}); code != 200 {
+		t.Fatalf("join private with matching code status = %d, want 200", code)
 	}
 }

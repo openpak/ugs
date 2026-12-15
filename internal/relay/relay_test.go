@@ -377,3 +377,80 @@ func TestRelayMaxConnectionsSpoofAndClose(t *testing.T) {
 		t.Fatalf("c2 Accepted after c1 Close=%x", acc2)
 	}
 }
+
+func TestDisconnectRequiresPeerLink(t *testing.T) {
+	srv := startTestServer(t)
+
+	var hostID, peerID, outsiderHostID, outsiderID [AllocIDSize]byte
+	copy(hostID[:], randBytes(t, 16))
+	copy(peerID[:], randBytes(t, 16))
+	copy(outsiderHostID[:], randBytes(t, 16))
+	copy(outsiderID[:], randBytes(t, 16))
+
+	hostCD, peerCD := randBytes(t, 16), randBytes(t, 16)
+	outsiderHostCD, outsiderCD := randBytes(t, 16), randBytes(t, 16)
+	hostKey, peerKey := randBytes(t, HMACKeySize), randBytes(t, HMACKeySize)
+	outsiderHostKey, outsiderKey := randBytes(t, HMACKeySize), randBytes(t, HMACKeySize)
+
+	if err := srv.RegisterHost(hostID, hostCD, hostKey, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.RegisterClient(peerID, peerCD, peerKey, hostID); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.RegisterHost(outsiderHostID, outsiderHostCD, outsiderHostKey, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.RegisterClient(outsiderID, outsiderCD, outsiderKey, outsiderHostID); err != nil {
+		t.Fatal(err)
+	}
+
+	hostConn, _ := net.Dial("udp", srv.Addr().String())
+	peerConn, _ := net.Dial("udp", srv.Addr().String())
+	outsiderConn, _ := net.Dial("udp", srv.Addr().String())
+	defer hostConn.Close()
+	defer peerConn.Close()
+	defer outsiderConn.Close()
+
+	for _, x := range []struct {
+		c   net.Conn
+		cd  []byte
+		key []byte
+	}{
+		{hostConn, hostCD, hostKey},
+		{peerConn, peerCD, peerKey},
+		{outsiderConn, outsiderCD, outsiderKey},
+	} {
+		_, _ = x.c.Write(buildUTPBind(0, x.cd, x.key))
+		_ = readReply(t, x.c)
+	}
+
+	// Peer connects to host.
+	_, _ = peerConn.Write(buildConnectRequest(peerID, hostCD))
+	_ = readReply(t, peerConn)
+
+	// Unpeered bound outsider sends Disconnect naming hostID: must be dropped, not forwarded.
+	spoofDisc := make([]byte, DisconnectSize)
+	spoofDisc[0], spoofDisc[1], spoofDisc[2], spoofDisc[3] = Signature0, Signature1, ProtocolVersion, MsgDisconnect
+	copy(spoofDisc[4:20], outsiderID[:])
+	copy(spoofDisc[20:36], hostID[:])
+	_, _ = outsiderConn.Write(spoofDisc)
+	expectNoReply(t, hostConn)
+
+	// Legitimate peer link between peerID and hostID still relays traffic.
+	msg := buildRelay(peerID, hostID, []byte("still-alive"))
+	_, _ = peerConn.Write(msg)
+	if got := readReply(t, hostConn); !bytes.Equal(got, msg) {
+		t.Fatalf("relay after dropped spoof disconnect = %x, want %x", got, msg)
+	}
+
+	// Peered client sends Disconnect naming hostID: forwarded and tears down peer link.
+	realDisc := make([]byte, DisconnectSize)
+	realDisc[0], realDisc[1], realDisc[2], realDisc[3] = Signature0, Signature1, ProtocolVersion, MsgDisconnect
+	copy(realDisc[4:20], peerID[:])
+	copy(realDisc[20:36], hostID[:])
+	_, _ = peerConn.Write(realDisc)
+	if got := readReply(t, hostConn); !bytes.Equal(got, realDisc) {
+		t.Fatalf("legitimate disconnect = %x, want %x", got, realDisc)
+	}
+}
