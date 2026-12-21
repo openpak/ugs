@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Allow `JoinLobbyById` (`POST /v1/{id}/join`, `POST /v1/lobbies/{id}/join`, `POST /v1/lobbies/join` by `lobbyId`, `POST /v1/createorjoin`) on private lobbies without requiring `lobbyCode` (`openpak/prds#702`). Gang Beasts v1.28.1 creates private lobbies and sends `lobbyId` in Nintendo Switch friend invitations; `JoinLobbyByIdOptions` carries no `lobbyCode`, so the `v0.6.2` private-lobby `lobbyCode` gate returned HTTP `403 Forbidden` on every invite join. `isPrivate` continues to hide lobbies from `query` and `quickjoin`, generated lobby IDs are upgraded to 128-bit hex, and password-protected lobbies enforce `password` on join.
+- Add real-time Wire (`wss://wire.unity3d.com/v2/ws`) Centrifuge v4 `push.pub` `WireMessage` (`LobbyPatches`) broadcasting on `lobby-<id>` channels whenever players join, leave, or update player/lobby data or the lobby is deleted, so Gang Beasts hosts and guests receive `PlayerJoined`, `PlayerLeft`, `LobbyChanged`, and `LobbyDeleted` events immediately.
+
 ## v0.6.3 — 2026-12-21
 
 - Preserve `isPrivate`, `isLocked`, and `name` on partial `UpdateLobby` requests when Unity's Lobby SDK sends explicit JSON `null` for unset optional fields (and preserve `allocationId`/`connectionInfo` on partial `UpdatePlayer` requests), preventing lobby update and join replies from returning `"isPrivate": null` / `"isLocked": null` (which caused Gang Beasts invite joins to fail deserialization before reaching Relay).

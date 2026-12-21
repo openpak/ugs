@@ -90,6 +90,7 @@ type Server struct {
 	cfg   Config
 	db    Store
 	key   []byte
+	hub   *wireHub
 	hosts map[string]http.Handler
 }
 
@@ -113,7 +114,7 @@ func New(ctx context.Context, db Store, cfg Config) (*Server, error) {
 	if cfg.TokenTTL == 0 {
 		cfg.TokenTTL = time.Hour
 	}
-	s := &Server{cfg: cfg, db: db, key: key}
+	s := &Server{cfg: cfg, db: db, key: key, hub: newWireHub()}
 	s.hosts = map[string]http.Handler{
 		HostAuth: s.auth(), HostLobby: s.lobby(), HostRelay: s.relay(), HostQoS: s.qos(),
 		HostMatchmaker: s.matchmaker(), HostWire: s.wire(), HostMultiplay: s.multiplay(),

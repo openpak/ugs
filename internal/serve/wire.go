@@ -55,6 +55,100 @@ type wireUnsubReq struct {
 	Channel string `json:"channel"`
 }
 
+type wireSub struct {
+	ch chan []byte
+}
+
+type wireHub struct {
+	mu      sync.Mutex
+	subs    map[string]map[*wireSub]struct{}
+	offsets map[string]uint64
+}
+
+func newWireHub() *wireHub {
+	return &wireHub{
+		subs:    map[string]map[*wireSub]struct{}{},
+		offsets: map[string]uint64{},
+	}
+}
+
+func (h *wireHub) subscribe(channel string, sub *wireSub) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.subs[channel] == nil {
+		h.subs[channel] = map[*wireSub]struct{}{}
+	}
+	h.subs[channel][sub] = struct{}{}
+	return h.offsets[channel]
+}
+
+func (h *wireHub) unsubscribe(channel string, sub *wireSub) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if m := h.subs[channel]; m != nil {
+		delete(m, sub)
+		if len(m) == 0 {
+			delete(h.subs, channel)
+		}
+	}
+}
+
+func (h *wireHub) publish(channel string, payload string) {
+	h.mu.Lock()
+	h.offsets[channel]++
+	offset := h.offsets[channel]
+	targets := make([]*wireSub, 0, len(h.subs[channel]))
+	for sub := range h.subs[channel] {
+		targets = append(targets, sub)
+	}
+	h.mu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	frame, err := json.Marshal(map[string]any{
+		"push": map[string]any{
+			"channel": channel,
+			"pub": map[string]any{
+				"data":   map[string]any{"payload": payload},
+				"offset": offset,
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	for _, sub := range targets {
+		select {
+		case sub.ch <- frame:
+		default:
+		}
+	}
+}
+
+type lobbyPatch struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value,omitempty"`
+}
+
+func (s *Server) publishLobbyPatches(lobbyID string, version int, patches []lobbyPatch) {
+	if s.hub == nil || len(patches) == 0 {
+		return
+	}
+	b, err := json.Marshal(map[string]any{
+		"Version": version,
+		"Patches": patches,
+	})
+	if err != nil {
+		return
+	}
+	s.hub.publish("lobby-"+lobbyID, string(b))
+}
+
+func (s *Server) publishLobbyDeleted(lobbyID string, version int) {
+	s.publishLobbyPatches(lobbyID, version, []lobbyPatch{{Op: "remove", Path: "/"}})
+}
+
 func (s *Server) wireWS(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if key == "" {
@@ -108,6 +202,16 @@ func (s *Server) wireWS(w http.ResponseWriter, r *http.Request) {
 		return sendFrame(0x1, b)
 	}
 
+	sub := &wireSub{ch: make(chan []byte, 64)}
+	channels := map[string]bool{}
+	defer func() {
+		if s.hub != nil {
+			for ch := range channels {
+				s.hub.unsubscribe(ch, sub)
+			}
+		}
+	}()
+
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -117,6 +221,10 @@ func (s *Server) wireWS(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-done:
 				return
+			case msg := <-sub.ch:
+				if err := sendFrame(0x1, msg); err != nil {
+					return
+				}
 			case <-tk.C:
 				if err := sendFrame(0x1, []byte("{}")); err != nil {
 					return
@@ -155,7 +263,12 @@ func (s *Server) wireWS(w http.ResponseWriter, r *http.Request) {
 				case cmd.Connect != nil:
 					subs := map[string]any{}
 					for ch := range cmd.Connect.Subs {
-						subs[ch] = map[string]any{"epoch": "openpak", "offset": 0}
+						var off uint64
+						if s.hub != nil {
+							off = s.hub.subscribe(ch, sub)
+							channels[ch] = true
+						}
+						subs[ch] = map[string]any{"epoch": "openpak", "offset": off}
 					}
 					if err := sendJSON(map[string]any{
 						"id": cmd.ID,
@@ -168,16 +281,25 @@ func (s *Server) wireWS(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				case cmd.Subscribe != nil:
+					var off uint64
+					if s.hub != nil && cmd.Subscribe.Channel != "" {
+						off = s.hub.subscribe(cmd.Subscribe.Channel, sub)
+						channels[cmd.Subscribe.Channel] = true
+					}
 					if err := sendJSON(map[string]any{
 						"id": cmd.ID,
 						"subscribe": map[string]any{
 							"epoch":  "openpak",
-							"offset": 0,
+							"offset": off,
 						},
 					}); err != nil {
 						return
 					}
 				case cmd.Unsubscribe != nil:
+					if s.hub != nil && cmd.Unsubscribe.Channel != "" {
+						s.hub.unsubscribe(cmd.Unsubscribe.Channel, sub)
+						delete(channels, cmd.Unsubscribe.Channel)
+					}
 					if err := sendJSON(map[string]any{"id": cmd.ID}); err != nil {
 						return
 					}

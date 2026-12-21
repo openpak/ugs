@@ -522,13 +522,14 @@ func TestCreateLobbyRejectsDuplicateID(t *testing.T) {
 	}
 }
 
-func TestJoinPrivateLobbyRequiresCodeOrMembership(t *testing.T) {
+func TestPrivateLobbyJoinByIdAndPassword(t *testing.T) {
 	s, err := New(context.Background(), newMemStore(), Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	hostTok, _ := signIn(t, s)
 	guestTok, _ := signIn(t, s)
+	guest2Tok, _ := signIn(t, s)
 
 	code, lob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
 		"name":       "secret-room",
@@ -540,29 +541,231 @@ func TestJoinPrivateLobbyRequiresCodeOrMembership(t *testing.T) {
 	}
 	id := lob["id"].(string)
 	lcode := lob["lobbyCode"].(string)
-
-	// Host (existing member) can re-join by ID without lobbyCode.
-	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", hostTok, map[string]any{}); code != 200 {
-		t.Fatalf("existing member join status = %d, want 200", code)
+	if len(id) < 32 {
+		t.Fatalf("generated lobby id too short (%d chars): %q", len(id), id)
 	}
 
-	// Non-member joining private lobby by ID without lobbyCode or with wrong code gets 403.
-	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{}); code != 403 {
-		t.Fatalf("join private without code status = %d, want 403", code)
+	// Private lobbies stay hidden from query and quickjoin.
+	if code, q := call(t, s, HostLobby, "POST", "/v1/query", guestTok, map[string]any{}); code != 200 || len(q["results"].([]any)) != 0 {
+		t.Fatalf("private lobby leaked into query: %d %v", code, q)
 	}
-	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{"lobbyCode": "WRONGC"}); code != 403 {
-		t.Fatalf("join private with wrong code status = %d, want 403", code)
-	}
-	if code, _ := call(t, s, HostLobby, "POST", "/v1/lobbies/join", guestTok, map[string]any{"lobbyId": id}); code != 403 {
-		t.Fatalf("join private via /v1/lobbies/join by id status = %d, want 403", code)
-	}
-	if code, _ := call(t, s, HostLobby, "POST", "/v1/createorjoin", guestTok, map[string]any{"id": id, "maxPlayers": 4}); code != 403 {
-		t.Fatalf("createorjoin private without code status = %d, want 403", code)
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/quickjoin", guestTok, map[string]any{}); code != 404 {
+		t.Fatalf("private lobby joined via quickjoin: %d, want 404", code)
 	}
 
-	// Non-member supplying the matching lobbyCode succeeds.
-	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{"lobbyCode": lcode}); code != 200 {
-		t.Fatalf("join private with matching code status = %d, want 200", code)
+	// Invited non-member joins private lobby by ID without lobbyCode (Gang Beasts Switch invite flow).
+	code, joined := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{
+		"player": map[string]any{"data": map[string]any{"DisplayName": map[string]any{"value": "Guest", "visibility": "member"}}},
+	})
+	if code != 200 || joined["availableSlots"].(float64) != 2 {
+		t.Fatalf("join private by ID status = %d %v, want 200", code, joined)
+	}
+	if _, leaked := joined["lobbyCode"]; leaked {
+		t.Fatalf("private lobbyCode leaked to non-host member: %v", joined)
+	}
+
+	// Joining private lobby by code still succeeds.
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/joinbycode", guest2Tok, map[string]any{"lobbyCode": lcode}); code != 200 {
+		t.Fatalf("join private by code status = %d, want 200", code)
+	}
+
+	// Password-protected lobby enforces password and never leaks _password.
+	code, pwLob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
+		"name":       "pw-room",
+		"maxPlayers": 4,
+		"isPrivate":  true,
+		"password":   "secret99",
+	})
+	if code != 201 || pwLob["hasPassword"] != true {
+		t.Fatalf("create password lobby: %d %v", code, pwLob)
+	}
+	if _, leaked := pwLob["_password"]; leaked {
+		t.Fatalf("internal _password field leaked: %v", pwLob)
+	}
+	pwID := pwLob["id"].(string)
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+pwID+"/join", guestTok, map[string]any{}); code != 403 {
+		t.Fatalf("join password lobby without password status = %d, want 403", code)
+	}
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+pwID+"/join", guestTok, map[string]any{"password": "wrong"}); code != 403 {
+		t.Fatalf("join password lobby with wrong password status = %d, want 403", code)
+	}
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+pwID+"/join", guestTok, map[string]any{"password": "secret99"}); code != 200 {
+		t.Fatalf("join password lobby with matching password status = %d, want 200", code)
+	}
+}
+
+func TestWireLobbyPatchBroadcasts(t *testing.T) {
+	s, err := New(context.Background(), newMemStore(), Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	hostTok, _ := signIn(t, s)
+	guestTok, guestID := signIn(t, s)
+	code, lob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
+		"name":       "wire-room",
+		"maxPlayers": 4,
+		"isPrivate":  true,
+	})
+	if code != 201 {
+		t.Fatalf("create: %d %v", code, lob)
+	}
+	id := lob["id"].(string)
+	channel := "lobby-" + id
+
+	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(ts.URL, "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+	_, _ = rw.WriteString("GET /v2/ws HTTP/1.1\r\n" +
+		"Host: " + HostWire + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n")
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	sendClientText := func(msg string) {
+		t.Helper()
+		payload := []byte(msg)
+		mask := [4]byte{0x11, 0x22, 0x33, 0x44}
+		var hdr []byte
+		hdr = append(hdr, 0x81)
+		if len(payload) < 126 {
+			hdr = append(hdr, 0x80|byte(len(payload)))
+		} else {
+			hdr = append(hdr, 0x80|126, byte(len(payload)>>8), byte(len(payload)))
+		}
+		hdr = append(hdr, mask[:]...)
+		masked := make([]byte, len(payload))
+		for i, b := range payload {
+			masked[i] = b ^ mask[i%4]
+		}
+		if _, err := rw.Write(append(hdr, masked...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := rw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readPushPatches := func() []lobbyPatch {
+		t.Helper()
+		op, body, err := readWSFrame(rw.Reader)
+		if err != nil || op != 0x1 {
+			t.Fatalf("read push: op=%d err=%v", op, err)
+		}
+		var frame struct {
+			Push struct {
+				Channel string `json:"channel"`
+				Pub     struct {
+					Offset uint64 `json:"offset"`
+					Data   struct {
+						Payload string `json:"payload"`
+					} `json:"data"`
+				} `json:"pub"`
+			} `json:"push"`
+		}
+		if err := json.Unmarshal(body, &frame); err != nil {
+			t.Fatalf("unmarshal push %s: %v", string(body), err)
+		}
+		if frame.Push.Channel != channel || frame.Push.Pub.Offset == 0 {
+			t.Fatalf("unexpected push envelope: %s", string(body))
+		}
+		var lp struct {
+			Version int          `json:"Version"`
+			Patches []lobbyPatch `json:"Patches"`
+		}
+		if err := json.Unmarshal([]byte(frame.Push.Pub.Data.Payload), &lp); err != nil {
+			t.Fatalf("unmarshal LobbyPatches %q: %v", frame.Push.Pub.Data.Payload, err)
+		}
+		return lp.Patches
+	}
+
+	sendClientText(`{"id":1,"connect":{"token":"tok","subs":{"` + channel + `":{"channel":"` + channel + `","token":"ctok"}}}}`)
+	if _, _, err := readWSFrame(rw.Reader); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Guest joins -> host receives /players/1 add patch.
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/join", guestTok, map[string]any{
+		"player": map[string]any{"data": map[string]any{"DisplayName": map[string]any{"value": "Guest", "visibility": "member"}}},
+	}); code != 200 {
+		t.Fatalf("guest join: %d", code)
+	}
+	patches := readPushPatches()
+	if len(patches) == 0 || patches[0].Op != "add" || patches[0].Path != "/players/1" {
+		t.Fatalf("expected add /players/1 patch, got %+v", patches)
+	}
+
+	// 2. Host updates lobby data -> subscriber receives /data/RelayJoinCode add patch.
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id, hostTok, map[string]any{
+		"data": map[string]any{"RelayJoinCode": map[string]any{"value": "RELAY9", "visibility": "member"}},
+	}); code != 200 {
+		t.Fatalf("lobby update: %d", code)
+	}
+	patches = readPushPatches()
+	foundRelay := false
+	for _, p := range patches {
+		if p.Op == "add" && p.Path == "/data/RelayJoinCode" {
+			foundRelay = true
+		}
+	}
+	if !foundRelay {
+		t.Fatalf("expected /data/RelayJoinCode patch, got %+v", patches)
+	}
+
+	// 3. Guest updates player data -> subscriber receives /players/1/data/LastUpdated patch (and no /allocationId).
+	if code, _ := call(t, s, HostLobby, "POST", "/v1/"+id+"/players/"+guestID, guestTok, map[string]any{
+		"allocationId": "alloc-2",
+		"data":         map[string]any{"LastUpdated": map[string]any{"value": "now", "visibility": "member"}},
+	}); code != 200 {
+		t.Fatalf("player update: %d", code)
+	}
+	patches = readPushPatches()
+	foundPlayerData := false
+	for _, p := range patches {
+		if strings.Contains(p.Path, "allocationId") {
+			t.Fatalf("unexpected unimplemented /allocationId patch: %+v", p)
+		}
+		if p.Op == "add" && p.Path == "/players/1/data/LastUpdated" {
+			foundPlayerData = true
+		}
+	}
+	if !foundPlayerData {
+		t.Fatalf("expected /players/1/data/LastUpdated patch, got %+v", patches)
+	}
+
+	// 4. Guest leaves -> subscriber receives remove /players/1.
+	if code, _ := call(t, s, HostLobby, "DELETE", "/v1/"+id+"/players/"+guestID, guestTok, nil); code != 204 {
+		t.Fatalf("remove player: %d", code)
+	}
+	patches = readPushPatches()
+	if len(patches) == 0 || patches[0].Op != "remove" || patches[0].Path != "/players/1" {
+		t.Fatalf("expected remove /players/1 patch, got %+v", patches)
+	}
+
+	// 5. Host deletes lobby -> subscriber receives remove /.
+	if code, _ := call(t, s, HostLobby, "DELETE", "/v1/"+id, hostTok, nil); code != 204 {
+		t.Fatalf("delete lobby: %d", code)
+	}
+	patches = readPushPatches()
+	if len(patches) != 1 || patches[0].Op != "remove" || patches[0].Path != "/" {
+		t.Fatalf("expected remove / patch on delete, got %+v", patches)
 	}
 }
 

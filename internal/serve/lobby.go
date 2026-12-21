@@ -117,14 +117,48 @@ func playerObj(id string, in map[string]any) map[string]any {
 	return p
 }
 
-// view hides what only the host may see: the lobby code of a private lobby is the host's to share.
+// view returns the client-safe lobby view: strips internal server fields and
+// hides a private lobby's code from non-hosts.
 func view(m map[string]any, caller string) map[string]any {
 	out := map[string]any{}
 	for k, v := range m {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
 		out[k] = v
 	}
 	if out["hostId"] != caller && out["isPrivate"] == true {
 		delete(out, "lobbyCode")
+	}
+	return out
+}
+
+func lobbyVersion(m map[string]any) int {
+	switch v := m["version"].(type) {
+	case int:
+		return v
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+func dataPatches(prefix string, existing, patch map[string]any) []lobbyPatch {
+	var out []lobbyPatch
+	for k, v := range patch {
+		path := prefix + "/" + k
+		if v == nil {
+			if _, existed := existing[k]; existed {
+				out = append(out, lobbyPatch{Op: "remove", Path: path})
+			}
+			continue
+		}
+		op := "add"
+		if _, existed := existing[k]; existed {
+			op = "replace"
+		}
+		out = append(out, lobbyPatch{Op: op, Path: path, Value: v})
 	}
 	return out
 }
@@ -166,9 +200,10 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	pl, _ := in["player"].(map[string]any)
 	id := str(in, "id")
 	if id == "" {
-		id = store.ID(8)
+		id = store.ID(16)
 	}
 	code := lobbyCode()
+	pw := str(in, "password")
 	upid := r.Header.Get("ProjectId")
 	if upid == "" {
 		upid = "openpak"
@@ -180,8 +215,11 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	m := map[string]any{
 		"id": id, "upid": upid, "environmentId": envID, "lobbyCode": code,
 		"name": str(in, "name"), "maxPlayers": float64(max), "isPrivate": priv, "isLocked": locked,
-		"hasPassword": false, "hostId": p, "players": []any{playerObj(p, pl)}, "data": in["data"],
+		"hasPassword": pw != "", "hostId": p, "players": []any{playerObj(p, pl)}, "data": in["data"],
 		"created": now(), "version": float64(0),
+	}
+	if pw != "" {
+		m["_password"] = pw
 	}
 	if m["data"] == nil {
 		m["data"] = map[string]any{}
@@ -194,7 +232,7 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 		writeErr(w, 500, "internal error")
 		return
 	}
-	writeJSON(w, statusCode, m)
+	writeJSON(w, statusCode, view(m, p))
 }
 
 func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d store.Doc, m, in map[string]any) {
@@ -208,14 +246,14 @@ func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d s
 			return
 		}
 	}
-	if priv, _ := m["isPrivate"].(bool); priv {
-		code := strings.ToUpper(strings.TrimSpace(str(in, "lobbyCode")))
-		want := strings.ToUpper(strings.TrimSpace(d.Code))
-		if want == "" {
-			want = strings.ToUpper(strings.TrimSpace(str(m, "lobbyCode")))
-		}
-		if code == "" || len(code) != len(want) || subtle.ConstantTimeCompare([]byte(code), []byte(want)) != 1 {
-			writeErr(w, http.StatusForbidden, "lobby is private")
+	// Unity Lobby's isPrivate flag hides a lobby from Query/QuickJoin while still
+	// permitting JoinLobbyById (used by platform invitations, which carry lobbyId
+	// and never send lobbyCode) and JoinLobbyByCode. Only password-protected
+	// lobbies require a matching password on join.
+	if pw, _ := m["_password"].(string); pw != "" {
+		got := str(in, "password")
+		if len(got) != len(pw) || subtle.ConstantTimeCompare([]byte(got), []byte(pw)) != 1 {
+			writeErr(w, http.StatusForbidden, "invalid lobby password")
 			return
 		}
 	}
@@ -224,11 +262,18 @@ func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d s
 		return
 	}
 	pl, _ := in["player"].(map[string]any)
-	m["players"] = append(players, playerObj(p, pl))
+	newPlayer := playerObj(p, pl)
+	idx := len(players)
+	m["players"] = append(players, newPlayer)
 	if s.saveLobby(r, d, m) != nil {
 		writeErr(w, 500, "internal error")
 		return
 	}
+	s.publishLobbyPatches(d.ID, lobbyVersion(m), []lobbyPatch{
+		{Op: "add", Path: fmt.Sprintf("/players/%d", idx), Value: newPlayer},
+		{Op: "replace", Path: "/availableSlots", Value: m["availableSlots"]},
+		{Op: "replace", Path: "/lastUpdated", Value: m["lastUpdated"]},
+	})
 	writeJSON(w, 200, view(m, p))
 }
 
@@ -243,38 +288,67 @@ func (s *Server) updateLobby(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 	in := readJSON(r)
+	var patches []lobbyPatch
 	if v, ok := in["name"].(string); ok {
 		m["name"] = v
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/name", Value: v})
 	}
 	for _, k := range []string{"isPrivate", "isLocked"} {
 		if v, ok := in[k].(bool); ok {
 			m[k] = v
+			patches = append(patches, lobbyPatch{Op: "replace", Path: "/" + k, Value: v})
 		}
+	}
+	if v, ok := in["password"].(string); ok {
+		if v == "" {
+			delete(m, "_password")
+			m["hasPassword"] = false
+		} else {
+			m["_password"] = v
+			m["hasPassword"] = true
+		}
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/hasPassword", Value: m["hasPassword"]})
 	}
 	if patch, ok := in["data"].(map[string]any); ok {
 		cur, _ := m["data"].(map[string]any)
+		patches = append(patches, dataPatches("/data", cur, patch)...)
 		m["data"] = mergeData(cur, patch)
 	}
+	maxChanged := false
 	if v := num(in, "maxPlayers", 0); v > 0 {
 		m["maxPlayers"] = float64(v)
+		maxChanged = true
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/maxPlayers", Value: v})
 	}
 	if v := str(in, "hostId"); v != "" {
 		m["hostId"], d.Owner = v, v
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/hostId", Value: v})
 	}
 	if s.saveLobby(r, d, m) != nil {
 		writeErr(w, 500, "internal error")
 		return
 	}
-	writeJSON(w, 200, m)
+	if maxChanged {
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/availableSlots", Value: m["availableSlots"]})
+	}
+	if len(patches) > 0 {
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/lastUpdated", Value: m["lastUpdated"]})
+		s.publishLobbyPatches(d.ID, lobbyVersion(m), patches)
+	}
+	writeJSON(w, 200, view(m, p))
 }
 
 func (s *Server) deleteLobby(w http.ResponseWriter, r *http.Request, p string) {
-	_, m, ok := s.loadLobby(r, r.PathValue("id"))
+	id := r.PathValue("id")
+	_, m, ok := s.loadLobby(r, id)
 	if ok && m["hostId"] != p {
 		writeErr(w, 403, "only the host may delete the lobby")
 		return
 	}
-	_ = s.db.DeleteLobby(r.Context(), r.PathValue("id"))
+	_ = s.db.DeleteLobby(r.Context(), id)
+	if ok {
+		s.publishLobbyDeleted(id, lobbyVersion(m)+1)
+	}
 	w.WriteHeader(204)
 }
 
@@ -300,7 +374,7 @@ func (s *Server) queryLobbies(w http.ResponseWriter, r *http.Request, p string) 
 			continue
 		}
 		delete(m, "lobbyCode")
-		out = append(out, m)
+		out = append(out, view(m, ""))
 		if len(out) >= count {
 			break
 		}
@@ -334,20 +408,36 @@ func (s *Server) removePlayer(w http.ResponseWriter, r *http.Request, p string) 
 		return
 	}
 	var keep []any
-	for _, x := range m["players"].([]any) {
+	removedIdx := -1
+	for i, x := range m["players"].([]any) {
 		if x.(map[string]any)["id"] != pid {
 			keep = append(keep, x)
+		} else if removedIdx < 0 {
+			removedIdx = i
 		}
 	}
 	if len(keep) == 0 {
 		_ = s.db.DeleteLobby(r.Context(), d.ID)
+		s.publishLobbyDeleted(d.ID, lobbyVersion(m)+1)
 	} else {
 		m["players"] = keep
+		hostChanged := false
 		if m["hostId"] == pid { // the host left: the longest-standing player hosts
 			h := keep[0].(map[string]any)["id"]
 			m["hostId"], d.Owner = h, h.(string)
+			hostChanged = true
 		}
-		_ = s.saveLobby(r, d, m)
+		if s.saveLobby(r, d, m) == nil && removedIdx >= 0 {
+			patches := []lobbyPatch{
+				{Op: "remove", Path: fmt.Sprintf("/players/%d", removedIdx)},
+				{Op: "replace", Path: "/availableSlots", Value: m["availableSlots"]},
+				{Op: "replace", Path: "/lastUpdated", Value: m["lastUpdated"]},
+			}
+			if hostChanged {
+				patches = append(patches, lobbyPatch{Op: "replace", Path: "/hostId", Value: m["hostId"]})
+			}
+			s.publishLobbyPatches(d.ID, lobbyVersion(m), patches)
+		}
 	}
 	w.WriteHeader(204)
 }
@@ -364,23 +454,35 @@ func (s *Server) updatePlayer(w http.ResponseWriter, r *http.Request, p string) 
 		return
 	}
 	in := readJSON(r)
-	for _, x := range m["players"].([]any) {
+	var patches []lobbyPatch
+	for i, x := range m["players"].([]any) {
 		if pl := x.(map[string]any); pl["id"] == pid {
+			prefix := fmt.Sprintf("/players/%d", i)
 			for _, k := range []string{"allocationId", "connectionInfo"} {
 				if v, ok := in[k].(string); ok {
 					pl[k] = v
+					if k == "connectionInfo" {
+						patches = append(patches, lobbyPatch{Op: "replace", Path: prefix + "/connectionInfo", Value: v})
+					}
 				}
 			}
 			if patch, ok := in["data"].(map[string]any); ok {
 				cur, _ := pl["data"].(map[string]any)
+				patches = append(patches, dataPatches(prefix+"/data", cur, patch)...)
 				pl["data"] = mergeData(cur, patch)
 			}
-			pl["lastUpdated"] = now()
+			ts := now()
+			pl["lastUpdated"] = ts
+			patches = append(patches, lobbyPatch{Op: "replace", Path: prefix + "/lastUpdated", Value: ts})
 		}
 	}
 	if s.saveLobby(r, d, m) != nil {
 		writeErr(w, 500, "internal error")
 		return
+	}
+	if len(patches) > 0 {
+		patches = append(patches, lobbyPatch{Op: "replace", Path: "/lastUpdated", Value: m["lastUpdated"]})
+		s.publishLobbyPatches(d.ID, lobbyVersion(m), patches)
 	}
 	writeJSON(w, 200, view(m, p))
 }
@@ -444,14 +546,18 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 		pl, _ := in["player"].(map[string]any)
 		id := str(in, "id")
 		if id == "" {
-			id = store.ID(8)
+			id = store.ID(16)
 		}
 		code := lobbyCode()
+		pw := str(in, "password")
 		m := map[string]any{
 			"id": id, "upid": "openpak", "environmentId": "production", "lobbyCode": code,
 			"name": str(in, "name"), "maxPlayers": float64(max), "isPrivate": priv, "isLocked": locked,
-			"hasPassword": false, "hostId": p, "players": []any{playerObj(p, pl)}, "data": in["data"],
+			"hasPassword": pw != "", "hostId": p, "players": []any{playerObj(p, pl)}, "data": in["data"],
 			"created": now(), "version": float64(0),
+		}
+		if pw != "" {
+			m["_password"] = pw
 		}
 		if m["data"] == nil {
 			m["data"] = map[string]any{}
@@ -468,7 +574,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 			writeErr(w, 500, "internal error")
 			return
 		}
-		writeJSON(w, 200, m)
+		writeJSON(w, 200, view(m, p))
 	}))
 	mux.HandleFunc("POST "+pre+"/joinbycode", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		in := readJSON(r)
