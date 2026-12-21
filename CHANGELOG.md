@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.6.3 — 2026-12-21
+
+- Preserve `isPrivate`, `isLocked`, and `name` on partial `UpdateLobby` requests when Unity's Lobby SDK sends explicit JSON `null` for unset optional fields (and preserve `allocationId`/`connectionInfo` on partial `UpdatePlayer` requests), preventing lobby update and join replies from returning `"isPrivate": null` / `"isLocked": null` (which caused Gang Beasts invite joins to fail deserialization before reaching Relay).
+- Normalize lobby boolean fields (`isPrivate`, `isLocked`, `hasPassword`), `name`, and `data` on read and write so existing stored rows also return typed booleans.
+
 ## v0.6.2 — 2026-12-15
 
 - Prevent `createLobby` from overwriting an existing lobby on a caller-supplied `id` (`CreateLobby` with `ON CONFLICT DO NOTHING`, returning HTTP `409 Conflict`).

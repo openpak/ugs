@@ -565,3 +565,113 @@ func TestJoinPrivateLobbyRequiresCodeOrMembership(t *testing.T) {
 		t.Fatalf("join private with matching code status = %d, want 200", code)
 	}
 }
+
+func TestPartialLobbyAndPlayerUpdatesPreserveBooleansAndFields(t *testing.T) {
+	ms := newMemStore()
+	s, err := New(context.Background(), ms, Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostTok, _ := signIn(t, s)
+	guestTok, guestID := signIn(t, s)
+
+	code, lob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
+		"name":       "gb-party",
+		"maxPlayers": 4,
+		"isPrivate":  false,
+		"isLocked":   false,
+		"data":       map[string]any{"Crossplay": map[string]any{"value": "enabled", "visibility": "public"}},
+	})
+	if code != 201 {
+		t.Fatalf("create: %d %v", code, lob)
+	}
+	id := lob["id"].(string)
+
+	// Unity Lobby SDK's UpdateLobbyRequest serializes unset optional fields as explicit JSON null.
+	code, upd := call(t, s, HostLobby, "POST", "/v1/"+id, hostTok, map[string]any{
+		"name":       nil,
+		"maxPlayers": nil,
+		"isPrivate":  nil,
+		"isLocked":   nil,
+		"password":   nil,
+		"hostId":     nil,
+		"data":       map[string]any{"RelayJoinCode": map[string]any{"value": "RELAY1", "visibility": "member"}},
+	})
+	if code != 200 {
+		t.Fatalf("partial update: %d %v", code, upd)
+	}
+	if priv, ok := upd["isPrivate"].(bool); !ok || priv {
+		t.Fatalf("update isPrivate = %#v, want bool false", upd["isPrivate"])
+	}
+	if locked, ok := upd["isLocked"].(bool); !ok || locked {
+		t.Fatalf("update isLocked = %#v, want bool false", upd["isLocked"])
+	}
+	if name, ok := upd["name"].(string); !ok || name != "gb-party" {
+		t.Fatalf("update name = %#v, want %q", upd["name"], "gb-party")
+	}
+
+	// Joining via /v1/lobbies/{id}/join must also return booleans (never null).
+	code, joined := call(t, s, HostLobby, "POST", "/v1/lobbies/"+id+"/join", guestTok, map[string]any{
+		"player": map[string]any{"allocationId": "alloc-guest", "connectionInfo": "conn-1", "data": nil},
+	})
+	if code != 200 {
+		t.Fatalf("join: %d %v", code, joined)
+	}
+	if priv, ok := joined["isPrivate"].(bool); !ok || priv {
+		t.Fatalf("join isPrivate = %#v, want bool false", joined["isPrivate"])
+	}
+	if locked, ok := joined["isLocked"].(bool); !ok || locked {
+		t.Fatalf("join isLocked = %#v, want bool false", joined["isLocked"])
+	}
+
+	// Player heartbeat updates with null allocationId/connectionInfo must preserve existing values.
+	code, pu := call(t, s, HostLobby, "POST", "/v1/"+id+"/players/"+guestID, guestTok, map[string]any{
+		"allocationId":   nil,
+		"connectionInfo": nil,
+		"data":           map[string]any{"LastUpdated": map[string]any{"value": "2026-12-21T00:00:00Z", "visibility": "member"}},
+	})
+	if code != 200 {
+		t.Fatalf("player update: %d %v", code, pu)
+	}
+	for _, x := range pu["players"].([]any) {
+		pm := x.(map[string]any)
+		if pm["id"] == guestID {
+			if pm["allocationId"] != "alloc-guest" || pm["connectionInfo"] != "conn-1" {
+				t.Fatalf("player update wiped fields: %v", pm)
+			}
+		}
+	}
+
+	// Explicit boolean updates still work and survive a subsequent null-field update.
+	code, upd = call(t, s, HostLobby, "POST", "/v1/"+id, hostTok, map[string]any{"isPrivate": true, "isLocked": true})
+	if code != 200 || upd["isPrivate"] != true || upd["isLocked"] != true {
+		t.Fatalf("explicit bool update: %d %v", code, upd)
+	}
+	code, upd = call(t, s, HostLobby, "POST", "/v1/"+id, hostTok, map[string]any{"isPrivate": nil, "isLocked": nil})
+	if code != 200 || upd["isPrivate"] != true || upd["isLocked"] != true {
+		t.Fatalf("subsequent null update cleared booleans: %d %v", code, upd)
+	}
+
+	// Pre-existing rows stored with null isPrivate/isLocked/name are normalized on read/join.
+	doc := ms.lobbies[id]
+	doc.Private = false
+	doc.Body = []byte(`{"id":"` + id + `","lobbyCode":"ABCDEF","name":null,"maxPlayers":4,"availableSlots":3,"isPrivate":null,"isLocked":null,"hasPassword":null,"hostId":"host","players":[{"id":"host","data":{}}],"data":null,"version":1}`)
+	ms.lobbies[id] = doc
+
+	code, norm := call(t, s, HostLobby, "POST", "/v1/lobbies/"+id+"/join", guestTok, map[string]any{})
+	if code != 200 {
+		t.Fatalf("join normalized lobby: %d %v", code, norm)
+	}
+	if _, ok := norm["isPrivate"].(bool); !ok {
+		t.Fatalf("normalized isPrivate = %#v, want bool", norm["isPrivate"])
+	}
+	if _, ok := norm["isLocked"].(bool); !ok {
+		t.Fatalf("normalized isLocked = %#v, want bool", norm["isLocked"])
+	}
+	if _, ok := norm["hasPassword"].(bool); !ok {
+		t.Fatalf("normalized hasPassword = %#v, want bool", norm["hasPassword"])
+	}
+	if _, ok := norm["name"].(string); !ok {
+		t.Fatalf("normalized name = %#v, want string", norm["name"])
+	}
+}

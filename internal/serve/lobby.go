@@ -46,19 +46,47 @@ func mergeData(existing, patch map[string]any) map[string]any {
 	return out
 }
 
+func normalizeLobby(d store.Doc, m map[string]any) {
+	if _, ok := m["isPrivate"].(bool); !ok {
+		m["isPrivate"] = d.Private
+	}
+	if _, ok := m["isLocked"].(bool); !ok {
+		m["isLocked"] = false
+	}
+	if _, ok := m["hasPassword"].(bool); !ok {
+		m["hasPassword"] = false
+	}
+	if _, ok := m["name"].(string); !ok {
+		m["name"] = ""
+	}
+	if _, ok := m["data"].(map[string]any); !ok {
+		m["data"] = map[string]any{}
+	}
+}
+
+func unmarshalLobby(d store.Doc) (map[string]any, bool) {
+	m := map[string]any{}
+	if json.Unmarshal(d.Body, &m) != nil {
+		return nil, false
+	}
+	normalizeLobby(d, m)
+	return m, true
+}
+
 func (s *Server) loadLobby(r *http.Request, id string) (store.Doc, map[string]any, bool) {
 	d, err := s.db.GetLobby(r.Context(), id)
 	if err != nil {
 		return d, nil, false
 	}
-	m := map[string]any{}
-	if json.Unmarshal(d.Body, &m) != nil {
+	m, ok := unmarshalLobby(d)
+	if !ok {
 		return d, nil, false
 	}
 	return d, m, true
 }
 
 func prepareLobbyDoc(d store.Doc, m map[string]any) store.Doc {
+	normalizeLobby(d, m)
 	players, _ := m["players"].([]any)
 	m["availableSlots"] = int(m["maxPlayers"].(float64)) - len(players)
 	m["lastUpdated"] = now()
@@ -78,8 +106,11 @@ func (s *Server) insertLobby(r *http.Request, d store.Doc, m map[string]any) err
 
 func playerObj(id string, in map[string]any) map[string]any {
 	p := map[string]any{"id": id, "joined": now(), "lastUpdated": now(), "data": map[string]any{}}
-	for _, k := range []string{"data", "allocationId", "connectionInfo"} {
-		if v, ok := in[k]; ok {
+	if data, ok := in["data"].(map[string]any); ok {
+		p["data"] = data
+	}
+	for _, k := range []string{"allocationId", "connectionInfo"} {
+		if v, ok := in[k].(string); ok {
 			p[k] = v
 		}
 	}
@@ -212,8 +243,11 @@ func (s *Server) updateLobby(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 	in := readJSON(r)
-	for _, k := range []string{"name", "isPrivate", "isLocked"} {
-		if v, ok := in[k]; ok {
+	if v, ok := in["name"].(string); ok {
+		m["name"] = v
+	}
+	for _, k := range []string{"isPrivate", "isLocked"} {
+		if v, ok := in[k].(bool); ok {
 			m[k] = v
 		}
 	}
@@ -261,8 +295,8 @@ func (s *Server) queryLobbies(w http.ResponseWriter, r *http.Request, p string) 
 	}
 	out := []any{}
 	for _, d := range docs {
-		m := map[string]any{}
-		if json.Unmarshal(d.Body, &m) != nil || !matches(m, filters) {
+		m, ok := unmarshalLobby(d)
+		if !ok || !matches(m, filters) {
 			continue
 		}
 		delete(m, "lobbyCode")
@@ -278,8 +312,8 @@ func (s *Server) quickJoinLobby(w http.ResponseWriter, r *http.Request, p string
 	in := readJSON(r)
 	docs, _ := s.db.PublicLobbies(r.Context(), time.Now().Unix()-lobbyTTL, 50)
 	for _, d := range docs {
-		m := map[string]any{}
-		if json.Unmarshal(d.Body, &m) != nil || m["isLocked"] == true || m["availableSlots"].(float64) < 1 {
+		m, ok := unmarshalLobby(d)
+		if !ok || m["isLocked"] == true || m["availableSlots"].(float64) < 1 {
 			continue
 		}
 		s.joinLobby(w, r, p, d, m, in)
@@ -333,7 +367,7 @@ func (s *Server) updatePlayer(w http.ResponseWriter, r *http.Request, p string) 
 	for _, x := range m["players"].([]any) {
 		if pl := x.(map[string]any); pl["id"] == pid {
 			for _, k := range []string{"allocationId", "connectionInfo"} {
-				if v, ok := in[k]; ok {
+				if v, ok := in[k].(string); ok {
 					pl[k] = v
 				}
 			}
@@ -439,8 +473,12 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("POST "+pre+"/joinbycode", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		in := readJSON(r)
 		d, err := s.db.LobbyByCode(r.Context(), strings.ToUpper(str(in, "lobbyCode")))
-		m := map[string]any{}
-		if err != nil || json.Unmarshal(d.Body, &m) != nil {
+		if err != nil {
+			writeErr(w, 404, "lobby not found")
+			return
+		}
+		m, ok := unmarshalLobby(d)
+		if !ok {
 			writeErr(w, 404, "lobby not found")
 			return
 		}
@@ -545,8 +583,12 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 		} else {
 			d, err = s.db.LobbyByCode(r.Context(), strings.ToUpper(str(in, "lobbyCode")))
 		}
-		m := map[string]any{}
-		if err != nil || json.Unmarshal(d.Body, &m) != nil {
+		if err != nil {
+			writeErr(w, 404, "lobby not found")
+			return
+		}
+		m, ok := unmarshalLobby(d)
+		if !ok {
 			writeErr(w, 404, "lobby not found")
 			return
 		}
