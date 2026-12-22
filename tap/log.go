@@ -65,8 +65,8 @@ func opaque(seg string) bool {
 		}
 	}
 	// API words are kebab-case or camelCase; generated secrets skew
-	// snake_case, mixed-alphanumeric, UUID or long.
-	return (letters && digits) || (underscores && len(seg) >= 8) || len(seg) >= 24 || strings.Count(seg, "-") >= 3
+	// snake_case, mixed-alphanumeric, UUID or long (including 22-char base64url lobby IDs).
+	return (letters && digits) || (underscores && len(seg) >= 8) || len(seg) >= 22 || strings.Count(seg, "-") >= 3
 }
 
 // Shape returns the path with every opaque segment replaced by its tag,

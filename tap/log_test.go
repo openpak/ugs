@@ -33,6 +33,14 @@ func TestShapeKeepsWordsTagsIDs(t *testing.T) {
 	if plain != "/v1/players/me/lobbies" {
 		t.Fatalf("API words rewritten: %q", plain)
 	}
+	b64Lobby := "AbCdEfGhIjKlMnOpQrStUv"
+	lobbyShape := Shape("/v1/" + b64Lobby + "/join")
+	if !strings.HasPrefix(lobbyShape, "/v1/~") || !strings.HasSuffix(lobbyShape, "/join") {
+		t.Fatalf("22-char base64url lobby ID not tagged: %q", lobbyShape)
+	}
+	if strings.Contains(lobbyShape, b64Lobby) {
+		t.Fatalf("22-char base64url lobby ID leaked: %q", lobbyShape)
+	}
 }
 
 func TestQueryKeysDropValues(t *testing.T) {

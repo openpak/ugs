@@ -3,6 +3,7 @@ package serve
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,34 @@ import (
 
 // A lobby that is not heartbeaten for this long is gone (Unity's own rule is 30 s).
 const lobbyTTL = 60
+
+// Unity Lobby API error codes (ErrorStatus.code), mapped directly to LobbyExceptionReason by
+// Unity's Lobby SDK. Omitting "code" (0) causes the SDK to map every error to Unknown (16999).
+const (
+	lobbyErrValidation        = 16000
+	lobbyErrNotFound          = 16001
+	lobbyErrFull              = 16004
+	lobbyErrLocked            = 16005
+	lobbyErrAlreadyExists     = 16007
+	lobbyErrIncorrectPassword = 16009
+	lobbyErrForbidden         = 16403
+)
+
+func writeLobbyErr(w http.ResponseWriter, status, unityCode int, detail string) {
+	writeJSON(w, status, map[string]any{
+		"title":  http.StatusText(status),
+		"status": status,
+		"detail": detail,
+		"code":   unityCode,
+	})
+}
+
+// lobbyID generates a 128-bit unpadded base64url lobby ID (22 ASCII chars, [A-Za-z0-9_-]{22}),
+// matching Unity Lobby's ID format and fitting Gang Beasts Switch's fixed 22-byte friend
+// invitation receive buffer without truncation.
+func lobbyID() string {
+	return base64.RawURLEncoding.EncodeToString(rnd(16))
+}
 
 func lobbyCode() string {
 	const a = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -192,7 +221,7 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	in := readJSON(r)
 	max := num(in, "maxPlayers", 0)
 	if max < 1 || max > 100 {
-		writeErr(w, 422, "maxPlayers must be 1 to 100")
+		writeLobbyErr(w, 422, lobbyErrValidation, "maxPlayers must be 1 to 100")
 		return
 	}
 	priv, _ := in["isPrivate"].(bool)
@@ -200,7 +229,7 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	pl, _ := in["player"].(map[string]any)
 	id := str(in, "id")
 	if id == "" {
-		id = store.ID(16)
+		id = lobbyID()
 	}
 	code := lobbyCode()
 	pw := str(in, "password")
@@ -226,7 +255,7 @@ func (s *Server) createLobby(w http.ResponseWriter, r *http.Request, p string, s
 	}
 	if err := s.insertLobby(r, store.Doc{ID: id, Code: code, Owner: p}, m); err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			writeErr(w, http.StatusConflict, "lobby already exists")
+			writeLobbyErr(w, http.StatusConflict, lobbyErrAlreadyExists, "lobby already exists")
 			return
 		}
 		writeErr(w, 500, "internal error")
@@ -253,12 +282,16 @@ func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d s
 	if pw, _ := m["_password"].(string); pw != "" {
 		got := str(in, "password")
 		if len(got) != len(pw) || subtle.ConstantTimeCompare([]byte(got), []byte(pw)) != 1 {
-			writeErr(w, http.StatusForbidden, "invalid lobby password")
+			writeLobbyErr(w, http.StatusForbidden, lobbyErrIncorrectPassword, "invalid lobby password")
 			return
 		}
 	}
-	if locked, _ := m["isLocked"].(bool); locked || len(players) >= int(m["maxPlayers"].(float64)) {
-		writeErr(w, 409, "lobby is full or locked")
+	if locked, _ := m["isLocked"].(bool); locked {
+		writeLobbyErr(w, 409, lobbyErrLocked, "lobby is locked")
+		return
+	}
+	if len(players) >= int(m["maxPlayers"].(float64)) {
+		writeLobbyErr(w, 409, lobbyErrFull, "lobby is full")
 		return
 	}
 	pl, _ := in["player"].(map[string]any)
@@ -280,11 +313,11 @@ func (s *Server) joinLobby(w http.ResponseWriter, r *http.Request, p string, d s
 func (s *Server) updateLobby(w http.ResponseWriter, r *http.Request, p string) {
 	d, m, ok := s.loadLobby(r, r.PathValue("id"))
 	if !ok {
-		writeErr(w, 404, "lobby not found")
+		writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 		return
 	}
 	if m["hostId"] != p {
-		writeErr(w, 403, "only the host may update the lobby")
+		writeLobbyErr(w, 403, lobbyErrForbidden, "only the host may update the lobby")
 		return
 	}
 	in := readJSON(r)
@@ -342,7 +375,7 @@ func (s *Server) deleteLobby(w http.ResponseWriter, r *http.Request, p string) {
 	id := r.PathValue("id")
 	_, m, ok := s.loadLobby(r, id)
 	if ok && m["hostId"] != p {
-		writeErr(w, 403, "only the host may delete the lobby")
+		writeLobbyErr(w, 403, lobbyErrForbidden, "only the host may delete the lobby")
 		return
 	}
 	_ = s.db.DeleteLobby(r.Context(), id)
@@ -404,7 +437,7 @@ func (s *Server) removePlayer(w http.ResponseWriter, r *http.Request, p string) 
 	}
 	pid := r.PathValue("pid")
 	if pid != p && m["hostId"] != p {
-		writeErr(w, 403, "not allowed")
+		writeLobbyErr(w, 403, lobbyErrForbidden, "not allowed")
 		return
 	}
 	var keep []any
@@ -445,12 +478,12 @@ func (s *Server) removePlayer(w http.ResponseWriter, r *http.Request, p string) 
 func (s *Server) updatePlayer(w http.ResponseWriter, r *http.Request, p string) {
 	d, m, ok := s.loadLobby(r, r.PathValue("id"))
 	if !ok {
-		writeErr(w, 404, "lobby not found")
+		writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 		return
 	}
 	pid := r.PathValue("pid")
 	if pid != p {
-		writeErr(w, 403, "not allowed")
+		writeLobbyErr(w, 403, lobbyErrForbidden, "not allowed")
 		return
 	}
 	in := readJSON(r)
@@ -490,7 +523,7 @@ func (s *Server) updatePlayer(w http.ResponseWriter, r *http.Request, p string) 
 func (s *Server) lobbyToken(w http.ResponseWriter, r *http.Request, p string) {
 	id := r.PathValue("id")
 	if _, _, ok := s.loadLobby(r, id); !ok {
-		writeErr(w, 404, "lobby not found")
+		writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 		return
 	}
 	b, _ := io.ReadAll(r.Body)
@@ -538,7 +571,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 		}
 		max := num(in, "maxPlayers", 8)
 		if max < 1 || max > 100 {
-			writeErr(w, 422, "maxPlayers must be 1 to 100")
+			writeLobbyErr(w, 422, lobbyErrValidation, "maxPlayers must be 1 to 100")
 			return
 		}
 		priv, _ := in["isPrivate"].(bool)
@@ -546,7 +579,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 		pl, _ := in["player"].(map[string]any)
 		id := str(in, "id")
 		if id == "" {
-			id = store.ID(16)
+			id = lobbyID()
 		}
 		code := lobbyCode()
 		pw := str(in, "password")
@@ -568,7 +601,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 					s.joinLobby(w, r, p, d, existing, in)
 					return
 				}
-				writeErr(w, http.StatusConflict, "lobby already exists")
+				writeLobbyErr(w, http.StatusConflict, lobbyErrAlreadyExists, "lobby already exists")
 				return
 			}
 			writeErr(w, 500, "internal error")
@@ -580,12 +613,12 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 		in := readJSON(r)
 		d, err := s.db.LobbyByCode(r.Context(), strings.ToUpper(str(in, "lobbyCode")))
 		if err != nil {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		m, ok := unmarshalLobby(d)
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		s.joinLobby(w, r, p, d, m, in)
@@ -611,7 +644,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("GET "+pre+"/{id}", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		_, m, ok := s.loadLobby(r, r.PathValue("id"))
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		writeJSON(w, 200, view(m, p))
@@ -621,7 +654,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("DELETE "+pre+"/{id}", s.authed(s.deleteLobby))
 	mux.HandleFunc("POST "+pre+"/{id}/heartbeat", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		if s.db.Touch(r.Context(), r.PathValue("id")) != nil {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		w.WriteHeader(204)
@@ -629,7 +662,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("POST "+pre+"/{id}/join", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		d, m, ok := s.loadLobby(r, r.PathValue("id"))
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		s.joinLobby(w, r, p, d, m, nil)
@@ -637,7 +670,7 @@ func (s *Server) lobbyDirectRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("POST "+pre+"/{id}/reconnect", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		_, m, ok := s.loadLobby(r, r.PathValue("id"))
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		writeJSON(w, 200, view(m, p))
@@ -657,7 +690,7 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("GET "+pre+"/lobbies/{id}", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		_, m, ok := s.loadLobby(r, r.PathValue("id"))
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		writeJSON(w, 200, view(m, p))
@@ -667,7 +700,7 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("DELETE "+pre+"/lobbies/{id}", s.authed(s.deleteLobby))
 	mux.HandleFunc("POST "+pre+"/lobbies/{id}/heartbeat", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		if s.db.Touch(r.Context(), r.PathValue("id")) != nil {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		w.WriteHeader(204)
@@ -675,7 +708,7 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 	mux.HandleFunc("POST "+pre+"/lobbies/{id}/join", s.authed(func(w http.ResponseWriter, r *http.Request, p string) {
 		d, m, ok := s.loadLobby(r, r.PathValue("id"))
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		s.joinLobby(w, r, p, d, m, nil)
@@ -690,12 +723,12 @@ func (s *Server) lobbyRoutes(mux *http.ServeMux, pre string) {
 			d, err = s.db.LobbyByCode(r.Context(), strings.ToUpper(str(in, "lobbyCode")))
 		}
 		if err != nil {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		m, ok := unmarshalLobby(d)
 		if !ok {
-			writeErr(w, 404, "lobby not found")
+			writeLobbyErr(w, 404, lobbyErrNotFound, "lobby not found")
 			return
 		}
 		s.joinLobby(w, r, p, d, m, in)

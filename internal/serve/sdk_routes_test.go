@@ -541,8 +541,8 @@ func TestPrivateLobbyJoinByIdAndPassword(t *testing.T) {
 	}
 	id := lob["id"].(string)
 	lcode := lob["lobbyCode"].(string)
-	if len(id) < 32 {
-		t.Fatalf("generated lobby id too short (%d chars): %q", len(id), id)
+	if len(id) != 22 {
+		t.Fatalf("generated lobby id length = %d (%q), want 22", len(id), id)
 	}
 
 	// Private lobbies stay hidden from query and quickjoin.
@@ -877,4 +877,101 @@ func TestPartialLobbyAndPlayerUpdatesPreserveBooleansAndFields(t *testing.T) {
 	if _, ok := norm["name"].(string); !ok {
 		t.Fatalf("normalized name = %#v, want string", norm["name"])
 	}
+}
+
+func TestLobbyIDLengthAndUnityErrorCodes(t *testing.T) {
+	ms := newMemStore()
+	s, err := New(context.Background(), ms, Config{RelayHost: "203.0.113.9", RelayPort: 9000, Region: "openpak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostTok, _ := signIn(t, s)
+	guestTok, _ := signIn(t, s)
+
+	isValid22 := func(id string) bool {
+		if len(id) != 22 {
+			return false
+		}
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Both /v1/create and /v1/createorjoin must mint 22-char base64url IDs fitting Switch's 22-byte invite buffer.
+	code, lob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{
+		"name": "gb-invite", "maxPlayers": 2, "isPrivate": true,
+	})
+	if code != 201 {
+		t.Fatalf("create: %d %v", code, lob)
+	}
+	id := lob["id"].(string)
+	if !isValid22(id) {
+		t.Fatalf("create lobby id = %q (len %d), want 22-char base64url", id, len(id))
+	}
+	// Simulate Switch's fixed 22-byte INintendoInviteInterface receive buffer copy.
+	var switchRecvBuf [22]byte
+	n := copy(switchRecvBuf[:], id)
+	receivedID := string(switchRecvBuf[:n])
+	if receivedID != id {
+		t.Fatalf("lobby id %q truncated to %q in 22-byte Switch invite buffer", id, receivedID)
+	}
+	if code, joined := call(t, s, HostLobby, "POST", "/v1/"+receivedID+"/join", guestTok, map[string]any{}); code != 200 {
+		t.Fatalf("join via 22-byte Switch invite buffer: %d %v", code, joined)
+	}
+
+	code, coj := call(t, s, HostLobby, "POST", "/v1/createorjoin", hostTok, map[string]any{"name": "coj", "maxPlayers": 2})
+	if code != 200 {
+		t.Fatalf("createorjoin: %d %v", code, coj)
+	}
+	if cojID := coj["id"].(string); !isValid22(cojID) {
+		t.Fatalf("createorjoin lobby id = %q (len %d), want 22-char base64url", cojID, len(cojID))
+	}
+
+	// Error replies must carry Unity Lobby numeric "code" values (never omitted/0).
+	checkErrCode := func(label string, gotHTTP, wantHTTP int, body map[string]any, wantUnity int) {
+		t.Helper()
+		if gotHTTP != wantHTTP {
+			t.Fatalf("%s: http %d, want %d (%v)", label, gotHTTP, wantHTTP, body)
+		}
+		if got, _ := body["code"].(float64); int(got) != wantUnity {
+			t.Fatalf("%s: unity error code = %#v, want %d (%v)", label, body["code"], wantUnity, body)
+		}
+	}
+
+	// 404 LobbyNotFound (16001)
+	code, out := call(t, s, HostLobby, "POST", "/v1/missing-lobby-id/join", guestTok, map[string]any{})
+	checkErrCode("not found", code, 404, out, lobbyErrNotFound)
+
+	// 409 LobbyFull (16004) — id has maxPlayers=2 and host+guest are already in it
+	thirdTok, _ := signIn(t, s)
+	code, out = call(t, s, HostLobby, "POST", "/v1/"+id+"/join", thirdTok, map[string]any{})
+	checkErrCode("full", code, 409, out, lobbyErrFull)
+
+	// 409 LobbyLocked (16005)
+	code, _ = call(t, s, HostLobby, "POST", "/v1/"+id, hostTok, map[string]any{"maxPlayers": 4, "isLocked": true})
+	if code != 200 {
+		t.Fatalf("lock lobby: %d", code)
+	}
+	code, out = call(t, s, HostLobby, "POST", "/v1/"+id+"/join", thirdTok, map[string]any{})
+	checkErrCode("locked", code, 409, out, lobbyErrLocked)
+
+	// 403 Forbidden (16403)
+	code, out = call(t, s, HostLobby, "POST", "/v1/"+id, guestTok, map[string]any{"name": "nope"})
+	checkErrCode("forbidden", code, 403, out, lobbyErrForbidden)
+
+	// 409 LobbyAlreadyExists (16007)
+	code, out = call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{"id": id, "maxPlayers": 4})
+	checkErrCode("conflict", code, 409, out, lobbyErrAlreadyExists)
+
+	// 403 IncorrectPassword (16009)
+	code, pwLob := call(t, s, HostLobby, "POST", "/v1/create", hostTok, map[string]any{"maxPlayers": 4, "password": "secret"})
+	if code != 201 {
+		t.Fatalf("create pw lobby: %d", code)
+	}
+	code, out = call(t, s, HostLobby, "POST", "/v1/"+pwLob["id"].(string)+"/join", guestTok, map[string]any{"password": "wrong"})
+	checkErrCode("wrong password", code, 403, out, lobbyErrIncorrectPassword)
 }
